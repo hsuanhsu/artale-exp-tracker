@@ -1,6 +1,6 @@
 # Artale EXP Tracker
 
-> 本專案修改自 **[KevinChu1110/artale-exp-tracker](https://github.com/KevinChu1110/artale-exp-tracker)**，感謝原作者 Kevin 做出了 Mac 上第一個好用的練功追蹤工具。
+> 本專案修改自 **[KevinChu1110/artale-exp-tracker](https://github.com/KevinChu1110/artale-exp-tracker)**，感謝原作者 Kevin 做了 Mac 上好用的練功追蹤工具。
 > 這個版本在原作的基礎上加入了歷史紀錄、地圖與職業辨識、楓幣自動統計、Windows 版等功能，詳見下方「與原版的差異」。
 
 MapleStory Worlds（Artale）的練功效率追蹤工具。懸浮在遊戲畫面上，自動讀取經驗值與楓幣，即時顯示練功效率，並把每次練功存成歷史紀錄。
@@ -16,7 +16,7 @@ MapleStory Worlds（Artale）的練功效率追蹤工具。懸浮在遊戲畫面
 - **預估**：10 分鐘／60 分鐘可得經驗、距離升級還要多久
 - **楓幣**：自動讀取畫面右側「已獲得楓幣 (+N)」訊息累加，顯示每分鐘／每小時楓幣（僅供參考，可能有誤差）
 - **目前地圖**：自動讀取小地圖上的地圖名稱（例如「雲彩露臺<3>」）
-- **防誤讀**：等級只能維持或 +1，讀錯的數字會自動略過或修正
+- **防誤讀**：每次讀取（約 5 秒一次）之間，等級只會維持或 +1，突然跳好幾級的讀數會被當成讀錯而略過或修正；正常一級一級往上升，升幾級都會照實記錄
 - 懸浮在遊戲上方，Mac 全螢幕遊戲也能顯示
 
 ### 按鈕
@@ -51,19 +51,28 @@ MapleStory Worlds（Artale）的練功效率追蹤工具。懸浮在遊戲畫面
 - **遊戲請用「視窗」或「無邊框全螢幕」模式**：獨佔全螢幕時，懸浮框可能無法顯示在遊戲上方。
 - 需要 Windows 10（2004 以後）或 Windows 11。
 
-### macOS
-目前請從原始碼打包（需要 Python 3.12+ 與 [uv](https://docs.astral.sh/uv/)）：
+### macOS（Apple Silicon：M1 以後的 Mac）
+1. 到 [Releases](../../releases) 下載 `Artale-EXP-Tracker-macOS.zip`
+2. 解壓縮，把 `Artale EXP Tracker.app` 拖到「應用程式」
+3. 第一次打開如果出現「無法驗證開發者」或「Apple 無法檢查是否有惡意軟體」：
+   - 先按「完成」關掉提示
+   - 到「系統設定」→「隱私權與安全性」，往下找到 Artale EXP Tracker，按「強制打開」（或「仍要打開」）
+   - （因為這個程式沒有付費的 Apple 開發者簽章與公證）
+
+**macOS 權限**：第一次使用時，到「系統設定」→「隱私權與安全性」→「螢幕與系統錄音」，打開 Artale EXP Tracker。
+更新到新版本後，如果又一直跳出螢幕錄影的提示，把清單裡舊的 Artale EXP Tracker 刪掉（−）再重新打開即可。
+
+#### 從原始碼打包（開發者）
+需要 Python 3.12+ 與 [uv](https://docs.astral.sh/uv/)：
 
 ```bash
 git clone https://github.com/hsuanhsu/artale-exp-tracker.git
 cd artale-exp-tracker
 uv sync
-./build.sh   # 產生 dist/Artale EXP Tracker.app，拖到「應用程式」即可
+./build.sh   # 產生 dist/Artale EXP Tracker.app
 ```
 
 也可以不打包直接執行：`uv run python main.py`
-
-**macOS 權限**：第一次使用時，到「系統設定」→「隱私權與安全性」→「螢幕與系統錄音」，打開 Artale EXP Tracker。
 
 > `build.sh` 預設用名為「Artale Tracker Local Signing」的本機自簽憑證簽章，讓重新打包後權限不會失效。沒有這張憑證的話，把 `build.sh` 裡的 `IDENTITY` 改成 `-`（臨時簽章）即可，只是每次重新打包都要重新授權。
 
@@ -74,7 +83,7 @@ uv sync
 1. 開啟遊戲，再開啟 Artale EXP Tracker
 2. 按「開始追蹤」，懸浮框出現（此時還沒開始計算）
 3. 按懸浮框上的「開始」開始計算
-4. 練完按「停止」，這次的數據就會存進歷史紀錄
+4. 練完按「重置」或「停止」，這次的數據就會存進歷史紀錄
 
 ## 資料存放位置
 
@@ -100,7 +109,6 @@ uv sync
 - 新增：歷史紀錄（地圖、職業、備註、排序、刪除）、換地圖自動分段、寫紀錄、截圖
 - 新增：楓幣自動統計（讀取拾取訊息）、地圖與職業辨識
 - 新增：Windows 版（GitHub Actions 自動打包）
-- 修正：OCR 誤讀造成的經驗暴增與錯誤等級（例如 Lv.36 被讀成 Lv.69）、升級後等級延遲更新、暫停時間被算進統計
 - 改善：全螢幕遊戲上的懸浮框、開始／暫停／重置流程、白色線條按鈕圖示、新的 App 圖示
 - 移除：技能冷卻（不再監聽鍵盤，也不需要「輔助使用」權限）、背包校正
 

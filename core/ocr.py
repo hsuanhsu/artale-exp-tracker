@@ -2,7 +2,7 @@ import logging
 import re
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image
@@ -30,6 +30,7 @@ class OCRResult:
     mp_max: int | None = None
     raw_text: str = ""
     level_guessed: bool = False
+    exp_candidates: list = field(default_factory=list)  # other ways to read EXP/%
 
 
 def find_game_window() -> dict | None:
@@ -260,6 +261,69 @@ def parse_map_name(lines: list[tuple[str, float]]) -> str | None:
     return None
 
 
+_EXP_RUN = re.compile(r'(?:EXP|XP)\.?\s*([\d\s\[|(lI]{1,24}?)[.,](\d{1,2})\s*%')
+_EXP_RUN_NOLABEL = re.compile(r'E?X?P\.?\s*(\d{5,12}[\s\[|(lI]*\d{1,3})[.,](\d{1,2})\s*%')
+_SEP = "[|(lI"
+
+
+def _exp_candidates(run: str, frac: str) -> list[tuple[int, float]]:
+    """Ways to read the text between "EXP" and the "%" as (current EXP, percent).
+
+    The game shows "EXP 17204[8.83%]", but OCR may turn "[" into "|", "l", "1", or
+    drop it and the spaces: "17204|8.83", "172041 8.83", "1720418.83".
+    Most likely readings first.
+    """
+    out = []
+
+    def add(num: str, pct_int: str):
+        num = num.replace(" ", "")
+        if not num.isdigit() or not pct_int.isdigit() or int(pct_int) > 100:
+            return
+        if len(pct_int) > 1 and pct_int.startswith("0"):
+            return
+        out.append((int(num), float(f"{int(pct_int)}.{frac}")))
+
+    run = run.strip()
+    seps = [i for i, ch in enumerate(run) if ch in _SEP]
+    if seps:
+        i = seps[-1]
+        add(run[:i], run[i + 1:].strip())
+    elif " " in run:
+        num, pct_int = run.rsplit(" ", 1)
+        num = num.replace(" ", "")
+        if len(num) > 1 and num.endswith("1"):
+            add(num[:-1], pct_int)      # "[" read as "1"
+        add(num, pct_int)
+    else:
+        for k in (1, 2, 3):              # how many digits belong to the percent
+            num, pct_int = run[:-k], run[-k:]
+            if len(num) > 1 and num.endswith("1"):
+                add(num[:-1], pct_int)  # "1720418.83" -> 17204 [ 8.83
+        for k in (1, 2, 3):
+            add(run[:-k], run[-k:])     # bracket dropped entirely
+    return out
+
+
+def _parse_exp_a(clean: str, level: int | None, out: list | None = None) -> tuple[int, float] | None:
+    m = _EXP_RUN.search(clean) or _EXP_RUN_NOLABEL.search(clean)
+    if not m:
+        return None
+    cands = _exp_candidates(m.group(1), m.group(2))
+    if out is not None:
+        out.extend(cands)
+    if not cands:
+        return None
+    if level and EXP_TO_NEXT.get(level):
+        need = EXP_TO_NEXT[level]
+        for cur, pct in cands:
+            if cur < need and abs(cur / need * 100 - pct) <= 0.6:
+                return cur, pct
+    for cur, pct in cands:
+        if guess_level_from_exp(cur, pct) is not None:
+            return cur, pct
+    return cands[0]
+
+
 def parse_vision_results(texts: list[str]) -> OCRResult:
     """Parse Vision OCR results into structured data.
 
@@ -284,23 +348,10 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
     if lv_match:
         result.level = int(lv_match.group(1))
 
-    # --- EXP Format A: "EXP 159463281|74.53%" or "EXP.159463281[74.53%]" ---
-    # With the "EXP"/"XP" label any length is fine (right after a level-up it's only a
-    # few digits); the looser label-less form keeps its 5-digit minimum.
-    exp_a = re.search(
-        r'(?:EXP|XP)\.?\s*(\d{1,12})\s*([\[|\(|lI]?)\s*(\d{1,3})[.,](\d{1,2})\s*%',
-        clean
-    ) or re.search(
-        r'E?X?P\.?\s*(\d{5,12})\s*([\[|\(|lI]?)\s*(\d{1,3})[.,](\d{1,2})\s*%',
-        clean
-    )
+    # --- EXP Format A: "EXP 17204[8.83%]" (the bracket is often misread) ---
+    exp_a = _parse_exp_a(clean, result.level, result.exp_candidates)
     if exp_a:
-        digits, bracket = exp_a.group(1), exp_a.group(2)
-        result.exp_current = int(digits)
-        # The game shows "EXP 17204[8.83%]". When the "[" is missing from the OCR text
-        # it was usually read as a "1" glued onto the number (17204 -> 172041).
-        bracket_as_one = not bracket and len(digits) >= 2 and digits.endswith("1")
-        result.exp_percent = float(f"{exp_a.group(3)}.{exp_a.group(4)}")
+        result.exp_current, result.exp_percent = exp_a
 
     # --- EXP Format B: "36.94%(1044230/2827108)" ---
     if result.exp_current is None:
@@ -345,13 +396,6 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
     if hp_match:
         result.hp_current = int(hp_match.group(1))
         result.hp_max = int(hp_match.group(2))
-
-    # --- "[" read as "1": with no level to check against, trust the missing bracket ---
-    if exp_a and bracket_as_one and result.level is None:
-        result.exp_current //= 10
-        if 0 < result.exp_percent < 100:
-            result.exp_total = int(result.exp_current / (result.exp_percent / 100.0))
-            result.exp_remaining = result.exp_total - result.exp_current
 
     # --- A level that was read must agree with EXP and %: if dropping the last digit
     #     makes it agree, that digit was a misread "[" ---

@@ -226,6 +226,15 @@ class Tracker:
                 return r
         if r.level in (ref, ref + 1) or r.exp_current < 10:
             return r
+        # Another reading of the same text may fit the level we're on
+        # (e.g. "24360112.50%" = 24360 at 12.50%, not 243601 at 2.50%)
+        for cur, pct in getattr(r, "exp_candidates", []) or []:
+            for lv in (ref, ref + 1):
+                need = EXP_TO_NEXT.get(lv)
+                if need and cur < need and abs(cur / need * 100 - pct) <= 0.6:
+                    r.level, r.exp_current, r.exp_percent, r.level_guessed = lv, cur, pct, False
+                    r.exp_total, r.exp_remaining = need, need - cur
+                    return r
         cur = r.exp_current // 10
         for lv in (ref, ref + 1):
             need = EXP_TO_NEXT.get(lv)
