@@ -57,18 +57,12 @@ jobs:
       - name: Zip
         shell: pwsh
         run: |
-          # version in the file names (from core/version.py), e.g. "Artale EXP Tracker v1.3.2.exe"
-          $ver = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$ver") {
-            throw "tag ${{ github.ref_name }} does not match core/version.py ($ver)"
-          }
-          Rename-Item "dist/Artale EXP Tracker.exe" "Artale EXP Tracker v$ver.exe"
-          Compress-Archive -Path "dist/Artale EXP Tracker v$ver.exe" -DestinationPath "Artale-EXP-Tracker-v$ver-Windows.zip"
+          Compress-Archive -Path "dist/Artale EXP Tracker.exe" -DestinationPath "Artale-EXP-Tracker-Windows.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: Artale-EXP-Tracker-Windows
-          path: Artale-EXP-Tracker-*-Windows.zip
+          path: Artale-EXP-Tracker-Windows.zip
 
   macos:
     runs-on: macos-latest   # Apple Silicon
@@ -102,16 +96,12 @@ jobs:
           exit $code
 
       - name: Zip
-        # the .app keeps a fixed name so a new version replaces the old one in Applications;
-        # the version is in the zip name and the app's Info.plist
-        run: |
-          ver=$(python -c "from core.version import APP_VERSION; print(APP_VERSION)")
-          ditto -c -k --keepParent "dist/Artale EXP Tracker.app" "Artale-EXP-Tracker-v${ver}-macOS.zip"
+        run: ditto -c -k --keepParent "dist/Artale EXP Tracker.app" Artale-EXP-Tracker-macOS.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: Artale-EXP-Tracker-macOS
-          path: Artale-EXP-Tracker-*-macOS.zip
+          path: Artale-EXP-Tracker-macOS.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -124,5 +114,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: Artale-EXP-Tracker-*.zip
+          files: |
+            Artale-EXP-Tracker-Windows.zip
+            Artale-EXP-Tracker-macOS.zip
           generate_release_notes: true
