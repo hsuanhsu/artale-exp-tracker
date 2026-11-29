@@ -186,6 +186,10 @@ class FloatingOverlay(QWidget):
         row2.addStretch()
         exp_layout.addLayout(row2)
 
+        self._acc1_label = QLabel("近1分實得: 0")
+        self._acc1_label.setStyleSheet(f"color: {t['green']}; font-size: 16px; font-weight: bold;")
+        exp_layout.addWidget(self._acc1_label)
+
         self._acc_label = QLabel("近10分實得: 0  |  近60分實得: 0")
         self._acc_label.setStyleSheet(f"color: {t['green']}; font-size: 16px; font-weight: bold;")
         exp_layout.addWidget(self._acc_label)
@@ -300,6 +304,7 @@ class FloatingOverlay(QWidget):
             second = f"近60分實得: {fmt_wan(stats.acc_60min['exp'])}"
         else:  # under an hour the 60-min window is simply everything so far
             second = f"本次累計: {fmt_wan(stats.acc_total['exp'])}"
+        self._acc1_label.setText(f"近1分實得: {fmt_wan(stats.acc_1min['exp'])}")
         self._acc_label.setText(f"近10分實得: {fmt_wan(stats.acc_10min['exp'])}  |  {second}")
         self._proj_label.setText(
             f"預估 10分: {fmt_wan(stats.exp_10min)}  |  60分: {fmt_wan(stats.exp_60min)}"
