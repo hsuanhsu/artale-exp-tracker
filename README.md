@@ -48,8 +48,8 @@ MapleStory Worlds（Artale）的練功效率追蹤工具。懸浮在遊戲畫面
 ## 下載安裝
 
 ### Windows
-1. 到 [Releases](../../releases) 下載 `Artale-EXP-Tracker-Windows.zip`
-2. 解壓縮，執行資料夾裡的 `Artale EXP Tracker.exe`
+1. 到 [Releases](../../releases) 下載 `Artale-EXP-Tracker-v版本-Windows.zip`
+2. 解壓縮，執行 `Artale EXP Tracker v版本.exe`（只有這一個檔案，放在哪裡都可以；開啟要等幾秒）
 3. 第一次執行如果出現「Windows 已保護您的電腦」，點「其他資訊」→「仍要執行」（因為這個程式沒有付費的程式碼簽章）
 
 **Windows 必要設定**
@@ -60,7 +60,7 @@ MapleStory Worlds（Artale）的練功效率追蹤工具。懸浮在遊戲畫面
 - 需要 Windows 10（2004 以後）或 Windows 11。
 
 ### macOS（Apple Silicon：M1 以後的 Mac）
-1. 到 [Releases](../../releases) 下載 `Artale-EXP-Tracker-macOS.zip`
+1. 到 [Releases](../../releases) 下載 `Artale-EXP-Tracker-v版本-macOS.zip`
 2. 解壓縮，把 `Artale EXP Tracker.app` 拖到「應用程式」
 3. 第一次打開如果出現「無法驗證開發者」或「Apple 無法檢查是否有惡意軟體」：
    - 先按「完成」關掉提示
@@ -104,7 +104,9 @@ uv sync
 
 到 [Releases](../../releases) 下載新版，直接取代舊的就好：
 - **macOS**：把新的 `Artale EXP Tracker.app` 拖進「應用程式」並選「取代」。如果之後一直跳出螢幕錄影的提示，到「系統設定」→「隱私權與安全性」→「螢幕與系統錄音」，把舊的 Artale EXP Tracker 刪掉（−）再重新打開。
-- **Windows**：刪掉舊的資料夾，換成新解壓縮的資料夾。
+- **Windows**：直接用新的 `Artale EXP Tracker v版本.exe`，舊版的 .exe 可以刪掉。
+
+目前是哪一版，看設定視窗最下面的版本號，或檔名裡的版本號。
 
 歷史紀錄和設定存在上面的資料夾，不在 App 裡面，所以**更新不會讓紀錄不見**。
 
