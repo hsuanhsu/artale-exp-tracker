@@ -112,8 +112,8 @@ def ocr_status() -> str | None:
 
 # Meso pickup lines: "已獲得楓幣 (+438)". The text is faded and drawn over the game
 # scene, so OCR slips are common: 楓→根/枫, 幣→彤/币, "+"→"1", a row split in two.
-_MESO_CHARS = "楓枫根幣币弊帶幤敝彤"
-_NOT_MESO = ("經驗", "驗值", "其他", "道具", "道身")
+_MESO_CHARS = "楓枫根幣币弊帶幤敝彤碸"
+_NOT_MESO = ("經驗", "驗值", "經", "驗", "其他", "道具", "道身", "其心")
 _MESO_AMOUNT = re.compile(r"[\(（]\s*([+＋]|1(?=\d))?\s*(\d[\d,]{0,8})\s*[\)）]?")
 _MAP_SKIP = ("小地圖", "小地图", "地圖", "地图", "WORLD", "世界")
 
@@ -146,11 +146,17 @@ def parse_meso_lines(lines: list) -> list[int]:
     out = []
     for text, _y in _merge_rows(lines):
         clean = text.replace(" ", "")
-        if any(k in clean for k in _NOT_MESO) or not any(c in clean for c in _MESO_CHARS):
+        if any(k in clean for k in _NOT_MESO):
             continue
         m = _MESO_AMOUNT.search(clean)
         if not m:
             continue
+        # Windows OCR sometimes drops "楓幣" entirely ("已獲得 (+438)"): still a meso
+        # line if it says 獲得 and shows an explicit "+" amount (EXP/item lines keep
+        # their 經驗 / 道具 words and are skipped above)
+        if not any(c in clean for c in _MESO_CHARS):
+            if not ("獲" in clean or "得" in clean) or m.group(1) not in ("+", "＋"):
+                continue
         try:
             amount = int(m.group(2).replace(",", ""))
         except ValueError:
