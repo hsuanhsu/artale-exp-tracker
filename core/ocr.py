@@ -110,7 +110,11 @@ def ocr_status() -> str | None:
     return backend.ocr_status()
 
 
-_MESO_RE = re.compile(r"[楓枫][幣币弊帶幤敝]?.{0,4}?\+\s*([\d,]{1,9})")
+# Meso pickup lines: "已獲得楓幣 (+438)". The text is faded and drawn over the game
+# scene, so OCR slips are common: 楓→根/枫, 幣→彤/币, "+"→"1", a row split in two.
+_MESO_CHARS = "楓枫根幣币弊帶幤敝彤"
+_NOT_MESO = ("經驗", "驗值", "其他", "道具", "道身")
+_MESO_AMOUNT = re.compile(r"[\(（]\s*([+＋]|1(?=\d))?\s*(\d[\d,]{0,8})\s*[\)）]?")
 _MAP_SKIP = ("小地圖", "小地图", "地圖", "地图", "WORLD", "世界")
 
 
@@ -124,20 +128,63 @@ def _is_minimap_chrome(text: str) -> bool:
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
-def parse_meso_lines(lines: list[tuple[str, float]]) -> list[int]:
-    """Meso pickup amounts from '已獲得楓幣 (+107)' lines, ordered top (oldest) to bottom (newest)."""
+def _merge_rows(lines: list) -> list[tuple[str, float]]:
+    """Join pieces OCR returned separately for the same text row (left to right)."""
+    rows: list[list] = []
+    for ln in sorted(lines, key=lambda ln: ln[1]):
+        x = ln[2][0] if len(ln) == 3 else 0.0
+        if rows and abs(rows[-1][0] - ln[1]) < 0.012:
+            rows[-1][1].append((x, ln[0]))
+        else:
+            rows.append([ln[1], [(x, ln[0])]])
+    return [("".join(t for _, t in sorted(parts)), y) for y, parts in rows]
+
+
+def parse_meso_lines(lines: list) -> list[int]:
+    """Meso pickup amounts from '已獲得楓幣 (+107)' lines, ordered top (oldest) to bottom (newest).
+    `lines` may carry boxes (vision_lines with_boxes=True) so split rows can be joined."""
     out = []
-    for text, _y in lines:
-        clean = text.replace(" ", "").replace("（", "(").replace("）", ")")
-        m = _MESO_RE.search(clean)
-        if m:
-            try:
-                amount = int(m.group(1).replace(",", ""))
-            except ValueError:
-                continue
-            if 0 < amount <= 5_000_000:
-                out.append(amount)
+    for text, _y in _merge_rows(lines):
+        clean = text.replace(" ", "")
+        if any(k in clean for k in _NOT_MESO) or not any(c in clean for c in _MESO_CHARS):
+            continue
+        m = _MESO_AMOUNT.search(clean)
+        if not m:
+            continue
+        try:
+            amount = int(m.group(2).replace(",", ""))
+        except ValueError:
+            continue
+        if 0 < amount <= 5_000_000:
+            out.append(amount)
     return out
+
+
+MESO_ROI_X = 0.55  # pickup messages sit on the right side of the screen
+
+
+def read_meso_lines_best(path: str, game: dict) -> list[int]:
+    """Read the pickup-message area as-is and with boosted contrast; keep the reading
+    that found more pickups (faded text over bright scenery often needs the boost)."""
+    from PIL import ImageOps
+    bar = status_bar_roi(game)[3]
+    roi = (MESO_ROI_X, 0.2, 1.0 - MESO_ROI_X, 0.8 - bar)
+    best = parse_meso_lines(vision_lines(path, roi=roi, chinese=True, with_boxes=True))
+    with Image.open(path) as im:
+        W, H = im.size
+        box = (int(roi[0] * W), int(roi[1] * H), int((roi[0] + roi[2]) * W), int((roi[1] + roi[3]) * H))
+        boosted = ImageOps.autocontrast(im.crop(box).convert("L"), cutoff=2)
+        factor = min(4.0, getattr(backend, "OCR_TARGET_HEIGHT", 0) / max(1, H))
+        if factor > 1.05:
+            boosted = boosted.resize((int(boosted.width * factor), int(boosted.height * factor)), Image.LANCZOS)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        boosted.save(tmp_path)
+        alt = parse_meso_lines(vision_lines(tmp_path, chinese=True, with_boxes=True, enlarge=False))
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+    return alt if len(alt) > len(best) else best
 
 
 def read_meso_pickups(game: dict) -> list[int] | None:
@@ -148,9 +195,7 @@ def read_meso_pickups(game: dict) -> list[int] | None:
     if not path:
         return None
     try:
-        bar = status_bar_roi(game)[3]
-        lines = vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bar), chinese=True)
-        return parse_meso_lines(lines)
+        return read_meso_lines_best(path, game)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -171,7 +216,87 @@ _SIMPLIFIED = str.maketrans({"剑": "劍", "战": "戰", "骑": "騎", "师": "�
                              "龙": "龍", "黑": "黑", "毒": "毒", "雷": "雷", "见": "見", "习": "習"})
 
 
-def parse_job(lines: list) -> str | None:
+_DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "U": "0", "u": "0", "D": "0", "Q": "0",
+                            "l": "1", "I": "1", "|": "1", "i": "1", "S": "5", "s": "5",
+                            "B": "8", "Z": "2", "z": "2", "G": "6", "T": "7"})
+
+
+def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | None]:
+    """Read the level from the orange digit squares next to "LV." (bottom-left).
+
+    The squares are found by colour, only the white digits are kept and enlarged,
+    and that alone is read; small windows make the box too small to read otherwise.
+    Returns (level, box) with the box normalised to the whole image, or (None, None).
+    """
+    with Image.open(image_path) as im:
+        im = im.convert("RGB")
+        W, H = im.size
+        # The level box sits in the bottom-left corner of the status bar; searching
+        # only there keeps orange things in the game scene (flowers…) out
+        left, top = 0, int(H * 0.9)
+        region = im.crop((left, top, int(W * 0.12), H))
+    rw = region.width
+    xs, ys = [], []
+    for i, (r, g, b) in enumerate(region.getdata()):
+        if r > 190 and 90 < g < 190 and b < 110 and r - b > 120:  # the orange squares
+            xs.append(i % rw)
+            ys.append(i // rw)
+    if len(xs) < 20:
+        return None, None
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if (x1 - x0) > rw * 0.8 or (y1 - y0) < 4:
+        return None, None
+    box = region.crop((max(0, x0 - 2), max(0, y0 - 2), x1 + 3, y1 + 3))
+    mask = Image.new("L", box.size, 255)
+    mask.putdata([0 if (r > 200 and g > 200 and b > 180) else 255 for r, g, b in box.getdata()])
+    from PIL import ImageFilter, ImageOps
+    norm = ((left + x0) / W, (top + y0) / H, (left + x1) / W, (top + y1) / H)
+    mask = _close_digit_gaps(mask)
+    # Try a few sizes: OCR engines differ in what digit height they read best
+    for target, blur in ((140, 1), (90, 0), (200, 1.5), (60, 0)):
+        k = max(1.5, target / max(1, mask.height))
+        big = mask.resize((int(mask.width * k), int(mask.height * k)), Image.LANCZOS)
+        if blur:
+            big = big.filter(ImageFilter.GaussianBlur(blur))
+        big = ImageOps.expand(big, border=40, fill=255)
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            path = tmp.name
+        try:
+            big.save(path)
+            text = "".join(s for s, _ in vision_lines(path, enlarge=False))
+        finally:
+            Path(path).unlink(missing_ok=True)
+        digits = "".join(ch for ch in text.translate(_DIGIT_FIX) if ch.isdigit())
+        if digits and 1 <= int(digits) <= 200:
+            return int(digits), norm
+    return None, norm
+
+
+def _close_digit_gaps(mask: "Image.Image") -> "Image.Image":
+    """Each digit sits in its own square, so they are far apart ("3   7"); OCR then
+    tends to drop one. Rebuild the image with the digits next to each other."""
+    w, h = mask.size
+    px = mask.load()
+    inked = [any(px[x, y] < 128 for y in range(h)) for x in range(w)]
+    runs, start = [], None
+    for x, on in enumerate(inked + [False]):
+        if on and start is None:
+            start = x
+        elif not on and start is not None:
+            runs.append((start, x))
+            start = None
+    if len(runs) < 2:
+        return mask
+    gap = max(2, h // 8)
+    out = Image.new("L", (sum(b - a for a, b in runs) + gap * (len(runs) + 1), h), 255)
+    x = gap
+    for a, b in runs:
+        out.paste(mask.crop((a, 0, b, h)), (x, 0))
+        x += (b - a) + gap
+    return out
+
+
+def parse_job(lines: list, lv_box: tuple | None = None) -> str | None:
     """The job name shown next to the level box in the status bar (e.g. 刺客).
 
     Read by position, so any job works: the LV box sits at the far left; to its right
@@ -182,6 +307,8 @@ def parse_job(lines: list) -> str | None:
     """
     boxed = [ln for ln in lines if len(ln) == 3]
     lv = next((ln for ln in boxed if "LV" in ln[0].upper().replace(" ", "") and ln[2][0] < 0.1), None)
+    if lv is None and lv_box:
+        lv = ("LV", (lv_box[1] + lv_box[3]) / 2, lv_box)  # the orange level squares as anchor
 
     def short_cjk_line(ln):
         x0, y0, x1, y1 = ln[2]
@@ -385,7 +512,7 @@ def _parse_exp_a(clean: str, level: int | None, out: list | None = None) -> tupl
     return cands[0]
 
 
-def parse_vision_results(texts: list[str]) -> OCRResult:
+def parse_vision_results(texts: list[str], level_hint: int | None = None) -> OCRResult:
     """Parse Vision OCR results into structured data.
 
     Vision returns each text region separately. Handles multiple formats:
@@ -405,9 +532,11 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
 
     # --- Level ---
     # Try OCR first
-    lv_match = re.search(r'LV\.?\s*(\d{2,3})', clean, re.IGNORECASE)
+    lv_match = re.search(r'LV\.?\s*(\d{1,3})', clean, re.IGNORECASE)
     if lv_match:
         result.level = int(lv_match.group(1))
+    if level_hint and (result.level is None or result.level != level_hint):
+        result.level = level_hint  # read from the orange level box: more reliable
 
     # --- EXP Format A: "EXP 17204[8.83%]" (the bracket is often misread) ---
     exp_a = _parse_exp_a(clean, result.level, result.exp_candidates)
@@ -486,11 +615,12 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
         return None, game_info
 
     try:
+        level, lv_box = read_level_box(img_path, game_info)
         if read_map:
             game_info["map"] = read_map_name(img_path)
             bx, by, bw, bh = status_bar_roi(game_info)
             game_info["job"] = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True,
-                                                      with_boxes=True))
+                                                      with_boxes=True), lv_box=lv_box)
 
         texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info))]
 
@@ -498,7 +628,7 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
             logger.warning("Vision OCR returned no results")
             return None, game_info
 
-        result = parse_vision_results(texts)
+        result = parse_vision_results(texts, level_hint=level)
 
         if result.exp_current and result.exp_percent:
             logger.info(

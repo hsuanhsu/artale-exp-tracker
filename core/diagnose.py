@@ -72,10 +72,16 @@ def export(out_dir: Path | None = None) -> Path:
                 info += _region_report(img, "pickup messages", (0.45, 0.2, 0.55, 0.8 - bh), True)
 
                 bar = [s for s, _ in ocr.vision_lines(img, roi=(bx, by, bw, bh))]
-                r = ocr.parse_vision_results(bar)
+                r = ocr.parse_vision_results(bar, level_hint=ocr.read_level_box(img, game)[0])
                 info += ["", f"parsed status bar: level={r.level} exp={r.exp_current} pct={r.exp_percent} "
                              f"guessed={r.level_guessed} candidates={r.exp_candidates}"]
                 info.append(f"parsed map: {ocr.read_map_name(img)}")
+                lv, lv_box = ocr.read_level_box(img, game)
+                info.append(f"level box: {lv} at {lv_box}")
+                info.append(f"pickups (best of plain/boosted): {ocr.read_meso_lines_best(img, game)}")
+                bx2, by2, bw2, bh2 = ocr.status_bar_roi(game)
+                info.append("parsed job: " + str(ocr.parse_job(
+                    ocr.vision_lines(img, roi=(0.0, by2, 0.45, bh2), chinese=True, with_boxes=True), lv_box=lv_box)))
             except Exception as e:
                 info.append(f"ERROR while reading: {e!r}")
             finally:
