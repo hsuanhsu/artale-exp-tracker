@@ -170,7 +170,50 @@ def parse_meso_lines(lines: list) -> list[int]:
     return out
 
 
-MESO_ROI_X = 0.55  # pickup messages sit on the right side of the screen
+# ── "only read when the screen changed" ──────────────────────────────────────
+# OCR is the slow part (especially on Windows). Most of the time the status bar and
+# the pickup messages look exactly like they did a moment ago, so a cheap thumbnail
+# comparison decides whether a new OCR read is needed at all.
+
+def region_fingerprint(path: str, roi, size=(96, 32)) -> list[int]:
+    with Image.open(path) as im:
+        W, H = im.size
+        x, y, w, h = roi
+        box = (int(x * W), int(y * H), int((x + w) * W), int((y + h) * H))
+        return list(im.crop(box).convert("L").resize(size, Image.BILINEAR).tobytes())
+
+
+def same_picture(a: list[int] | None, b: list[int] | None, tolerance: float = 2.5) -> bool:
+    """True if two fingerprints differ by less than `tolerance` grey levels on average."""
+    if not a or not b or len(a) != len(b):
+        return False
+    return sum(abs(p - q) for p, q in zip(a, b)) / len(a) < tolerance
+
+
+class _Remember:
+    """The last fingerprint of a screen region and what was read from it."""
+
+    def __init__(self):
+        self.fp: list[int] | None = None
+        self.value = None
+
+    def get(self, fp):
+        return self.value if self.value is not None and same_picture(fp, self.fp) else None
+
+    def put(self, fp, value):
+        self.fp, self.value = fp, value
+
+
+_status_memory = _Remember()
+_meso_memory = _Remember()
+_job_memory = _Remember()
+
+# Status bar text (LV, job, HP/MP, EXP) sits in the bottom strip of the window: compare
+# only that strip, so monsters walking past above it don't count as a change
+STATUS_TEXT_STRIP = (0.0, 0.92, 1.0, 0.08)
+
+MESO_ROI_X = 0.65  # pickup messages are right-aligned on the right side of the screen
+MESO_ROI_TOP = 0.25
 
 
 MESO_DEBUG: list = []  # raw OCR text per variant from the last read (for self-test / diagnostics)
@@ -188,7 +231,7 @@ def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
     """
     from PIL import ImageOps
     bar = status_bar_roi(game)[3]
-    roi = (MESO_ROI_X, 0.2, 1.0 - MESO_ROI_X, 0.8 - bar)
+    roi = (MESO_ROI_X, MESO_ROI_TOP, 1.0 - MESO_ROI_X, 1.0 - bar - MESO_ROI_TOP)
     MESO_DEBUG.clear()
     with Image.open(path) as im:
         W, H = im.size
@@ -225,7 +268,15 @@ def read_meso_pickups(game: dict) -> list[int] | None:
     if not path:
         return None
     try:
-        return read_meso_lines_best(path, game)
+        bar = status_bar_roi(game)[3]
+        fp = region_fingerprint(path, (MESO_ROI_X, MESO_ROI_TOP, 1.0 - MESO_ROI_X, 1.0 - bar - MESO_ROI_TOP))
+        cached = _meso_memory.get(fp)
+        if cached is not None:
+            return list(cached)  # nothing new on screen: same messages as last time
+        found = read_meso_lines_best(path, game)
+        if found is not None:
+            _meso_memory.put(fp, found)
+        return found
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -656,13 +707,24 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
 
     try:
         level, lv_box = read_level_box(img_path, game_info)
+        strip = region_fingerprint(img_path, STATUS_TEXT_STRIP)
         if read_map:
             game_info["map"] = read_map_name(img_path)
             bx, by, bw, bh = status_bar_roi(game_info)
-            game_info["job"] = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True,
-                                                      with_boxes=True), lv_box=lv_box)
+            job_fp = region_fingerprint(img_path, (0.0, STATUS_TEXT_STRIP[1], 0.3, STATUS_TEXT_STRIP[3]))
+            job = _job_memory.get(job_fp)
+            if job is None:
+                job = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True,
+                                             with_boxes=True), lv_box=lv_box)
+                if job:
+                    _job_memory.put(job_fp, job)
+            game_info["job"] = job
 
-        texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info))]
+        texts = _status_memory.get(strip)
+        if texts is None:
+            texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info)) or []]
+            if texts:
+                _status_memory.put(strip, texts)
 
         if not texts:
             logger.warning("Vision OCR returned no results")
