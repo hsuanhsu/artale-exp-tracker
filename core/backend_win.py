@@ -32,6 +32,10 @@ except ImportError:  # pragma: no cover
 # taller strip costs little (only "LV" / "EXP ...%" patterns are used).
 STATUS_BAR_FRAC = 0.2
 
+# Windows OCR misses small text (a 1280x720 game window has ~11px letters).
+# Images are enlarged as if the window were this tall before reading.
+OCR_TARGET_HEIGHT = 2160
+
 _TITLE_KEYS = ("MapleStory", "maplestory", "MAPLESTORY")
 
 
@@ -177,31 +181,9 @@ async def _recognize(engine, path: str):
     return await engine.recognize_async(bitmap)
 
 
-def _ocr_in_worker(image_path: str, chinese: bool):
-    from winrt.windows.media.ocr import OcrEngine
-
-    engine = _engine(chinese)
-    if engine is None:
-        return []
-    with Image.open(image_path) as im:
-        W, H = im.size
-        limit = int(OcrEngine.max_image_dimension or 2600)
-        scale = 1.0
-        path = image_path
-        tmp = None
-        if max(W, H) > limit:
-            scale = limit / max(W, H)
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as t:
-                tmp = t.name
-            im.convert("RGB").resize((int(W * scale), int(H * scale)), Image.LANCZOS).save(tmp)
-            path = tmp
-    try:
-        result = asyncio.run(_recognize(engine, str(Path(path).resolve())))
-    finally:
-        if tmp:
-            Path(tmp).unlink(missing_ok=True)
-
-    sw, sh = W * scale, H * scale
+def _ocr_lines(engine, path: str):
+    """(text, (x0, y0, x1, y1) in pixels) per line for one image file."""
+    result = asyncio.run(_recognize(engine, str(Path(path).resolve())))
     out = []
     for line in result.lines:
         words = list(line.words)
@@ -211,14 +193,59 @@ def _ocr_in_worker(image_path: str, chinese: bool):
         y0 = min(w.bounding_rect.y for w in words)
         x1 = max(w.bounding_rect.x + w.bounding_rect.width for w in words)
         y1 = max(w.bounding_rect.y + w.bounding_rect.height for w in words)
-        text = line.text
+        out.append((line.text, (x0, y0, x1, y1)))
+    return out
+
+
+def _ocr_in_worker(image_path: str, chinese: bool):
+    from winrt.windows.media.ocr import OcrEngine
+
+    engine = _engine(chinese)
+    if engine is None:
+        return []
+    limit = int(OcrEngine.max_image_dimension or 2600) - 50
+    raw = []  # (text, pixel box in the original image)
+    with Image.open(image_path) as im:
+        im = im.convert("RGB")
+        W, H = im.size
+        if H > limit:  # very tall: shrink (rare; crops are short)
+            f = limit / H
+            im = im.resize((max(1, int(W * f)), limit), Image.LANCZOS)
+        else:
+            f = 1.0
+        w, h = im.size
+        # Wide images (an enlarged status bar) are read in overlapping tiles rather
+        # than shrunk back down, which would undo the enlargement.
+        overlap = min(300, limit // 4)
+        x = 0
+        while True:
+            x1 = min(w, x + limit)
+            tile = im if (x == 0 and x1 == w) else im.crop((x, 0, x1, h))
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as t:
+                tmp = t.name
+            try:
+                tile.save(tmp)
+                for text, (a, b, c, d) in _ocr_lines(engine, tmp):
+                    raw.append((text, ((a + x) / f, b / f, (c + x) / f, d / f)))
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+            if x1 >= w:
+                break
+            x = x1 - overlap
+
+    out, seen = [], []
+    for text, (x0, y0, x1, y1) in raw:
+        # the same line read twice in an overlap: keep the first
+        if any(text == s and abs(y0 - sy) < 4 and abs(x0 - sx) < 40 for s, sx, sy in seen):
+            continue
+        seen.append((text, x0, y0))
         if chinese:
             # Windows OCR puts spaces between CJK characters; drop those
             text = "".join(
                 ch for i, ch in enumerate(text)
                 if not (ch == " " and 0 < i < len(text) - 1 and _cjk(text[i - 1]) and _cjk(text[i + 1]))
             )
-        out.append((text, (x0 / sw, y0 / sh, x1 / sw, y1 / sh)))
+        out.append((text, (x0 / W, y0 / H, x1 / W, y1 / H)))
     return out
 
 

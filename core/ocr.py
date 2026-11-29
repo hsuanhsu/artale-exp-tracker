@@ -58,7 +58,7 @@ def capture_game_statusbar() -> tuple[str | None, dict | None]:
 
 
 def vision_lines(image_path: str, roi: tuple[float, float, float, float] | None = None,
-                 chinese: bool = False, with_boxes: bool = False) -> list:
+                 chinese: bool = False, with_boxes: bool = False, enlarge: bool = True) -> list:
     """OCR an image (optionally a region of it) and return (text, y_from_top) per line.
 
     roi is (x, y, w, h) normalised, measured from the TOP-left of the image.
@@ -67,15 +67,21 @@ def vision_lines(image_path: str, roi: tuple[float, float, float, float] | None 
     """
     rx, ry, rw, rh = roi or (0.0, 0.0, 1.0, 1.0)
     crop_path = None
-    if roi:
-        # Crop ourselves (more reliable than an OCR engine's region-of-interest option)
-        with Image.open(image_path) as im:
-            W, H = im.size
+    with Image.open(image_path) as im:
+        W, H = im.size
+        # Small game windows mean small letters: enlarge before reading
+        factor = min(4.0, getattr(backend, "OCR_TARGET_HEIGHT", 0) / max(1, H)) if enlarge else 1.0
+        if roi or factor > 1.05:
+            # Crop ourselves (more reliable than an OCR engine's region-of-interest option)
             box = (int(rx * W), int(ry * H), int((rx + rw) * W), int((ry + rh) * H))
+            part = im.crop(box)
+            if factor > 1.05:
+                part = part.convert("RGB").resize(
+                    (max(1, int(part.width * factor)), max(1, int(part.height * factor))), Image.LANCZOS)
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
                 crop_path = tmp.name
-            im.crop(box).save(crop_path)
-        image_path = crop_path
+            part.save(crop_path)
+            image_path = crop_path
     try:
         raw = backend.ocr(image_path, chinese)
     finally:
@@ -154,6 +160,7 @@ JOBS = sorted([
     "初心者",
     "劍士", "狂戰士", "十字軍", "英雄", "見習騎士", "騎士", "聖騎士", "槍騎兵", "龍騎士", "黑騎士",
     "法師", "火毒巫師", "火毒魔導士", "冰雷巫師", "冰雷魔導士", "大魔導士", "僧侶", "祭司", "主教",
+    "烈焰巫師", "寒冰巫師", "烈焰魔導士", "寒冰魔導士", "火毒魔導師", "冰雷魔導師",
     "弓箭手", "獵人", "遊俠", "箭神", "弩弓手", "狙擊手", "神射手",
     "盜賊", "刺客", "暗殺者", "夜使者", "俠盜", "神偷", "暗影神偷",
     "海盜", "打手", "格鬥家", "拳霸", "槍手", "神槍手", "槍神",
@@ -183,8 +190,16 @@ def _ocr_text_variants(img: "Image.Image") -> list[str]:
     """
     from PIL import ImageFilter, ImageOps
     g = img.convert("L")
+    # Small screens give tiny letters whose thin strokes vanish when thresholded:
+    # bring the line up to the height a Retina capture has (~60px) first.
+    if g.height < 60:
+        k = 60 / g.height
+        g = g.resize((int(g.width * k), 60), Image.LANCZOS)
+        thresholds = (215, 230, 240)
+    else:
+        thresholds = (240, 245)
     out = []
-    for th in (240, 245):
+    for th in thresholds:
         for s in (2, 3, 4):
             for thick in (0, 3):
                 b = g.point(lambda v, th=th: 0 if v > th else 255)
@@ -197,7 +212,7 @@ def _ocr_text_variants(img: "Image.Image") -> list[str]:
                     path = tmp.name
                 try:
                     b.save(path)
-                    text = "".join(s_ for s_, _ in vision_lines(path, chinese=True))
+                    text = "".join(s_ for s_, _ in vision_lines(path, chinese=True, enlarge=False))
                 finally:
                     Path(path).unlink(missing_ok=True)
                 if text:

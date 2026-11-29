@@ -69,8 +69,38 @@ def run(require_chinese: bool = False) -> int:
             print(f"[WARN] {problem}")
     finally:
         Path(path).unlink(missing_ok=True)
+    ok &= _small_window()
     print("SELFTEST", "PASSED" if ok else "FAILED")
     return 0 if ok else 1
+
+
+def _small_window() -> bool:
+    """A 1280x720 window at 100% scaling: ~11px letters, like a real report from Windows."""
+    W, H = 1280, 720
+    game = {"x": 0, "y": 0, "w": W, "h": H, "on_screen": True}
+    im = Image.new("RGB", (W, H), (110, 140, 90))
+    d = ImageDraw.Draw(im)
+    small = _font(13)
+    d.rectangle([0, 668, W, H], fill=(25, 28, 40))
+    d.text((12, 685), "LV.", font=_font(18), fill="white")
+    d.text((130, 674), "烈焰巫師", font=small, fill="white")
+    d.text((345, 676), "HP[953/1250]", font=small, fill="white")
+    d.text((510, 676), "MP[2040/3310]", font=small, fill="white")
+    d.text((690, 676), "EXP 140157[64.7% ]", font=small, fill="white")
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        path = tmp.name
+    im.save(path)
+    try:
+        bx, by, bw, bh = ocr.status_bar_roi(game)
+        bar = [s for s, _ in ocr.vision_lines(path, roi=(bx, by, bw, bh))]
+        print("  raw small-window status bar:", bar)
+        r = ocr.parse_vision_results(bar)
+        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True))
+        ok = r.exp_current == 140157 and r.exp_percent == 64.7 and r.level == 37
+        print(f"[{'OK' if ok else 'FAIL'}] small window: level={r.level} exp={r.exp_current} pct={r.exp_percent} job={job}")
+        return ok
+    finally:
+        Path(path).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

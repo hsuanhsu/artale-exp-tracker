@@ -20,6 +20,10 @@ except ImportError:  # pragma: no cover
 # (100pt on a ~950pt tall window)
 STATUS_BAR_FRAC = 100 / 949
 
+# Small captures (non-Retina screens, small game windows) are enlarged as if the
+# window were this tall before reading. A Retina capture is already ~1900px tall.
+OCR_TARGET_HEIGHT = 1400
+
 
 def find_game_window() -> dict | None:
     """Find the MapleStory Worlds window. on_screen is False when it's in another Space."""
