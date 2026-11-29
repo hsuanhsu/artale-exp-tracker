@@ -70,7 +70,7 @@ class _NumItem(QTableWidgetItem):
 class HistoryWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("練功紀錄")
+        self.setWindowTitle("歷史紀錄")
         self.resize(1040, 480)
         self.setStyleSheet(STYLE)
 
@@ -78,7 +78,7 @@ class HistoryWindow(QWidget):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
-        title = QLabel("練功紀錄")
+        title = QLabel("歷史紀錄")
         title.setStyleSheet("color: #f0c040; font-size: 17px; font-weight: bold;")
         layout.addWidget(title)
 

@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 
 from config.settings import Settings
 from core import history
+from core.version import APP_VERSION
 from core.ocr import do_capture_and_ocr, find_game_window, ocr_status, read_meso_pickups
 from core.tracker import Tracker
 from ui.styles import DARK_THEME
@@ -500,6 +501,12 @@ class MainWindow(QMainWindow):
         self._theme_combo.currentIndexChanged.connect(self._apply_live_settings)
         theme_row.addStretch()
         layout.addLayout(theme_row)
+
+        # Credits footer (plain text)
+        footer = QLabel(f"v{APP_VERSION} · Made by @hsuanhsu")
+        footer.setStyleSheet("color: #6c7080; font-size: 10px; padding-top: 4px;")
+        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(footer)
 
     def _setup_timers(self):
         self._capture_timer = QTimer(self)
