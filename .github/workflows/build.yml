@@ -49,7 +49,7 @@ jobs:
       - name: Self-test the packaged app
         shell: pwsh
         run: |
-          $exe = "dist/Artale EXP Tracker/Artale EXP Tracker.exe"
+          $exe = "dist/Artale EXP Tracker.exe"
           $p = Start-Process -FilePath $exe -ArgumentList "--selftest","--require-chinese","--out","selftest.txt" -Wait -PassThru
           Get-Content selftest.txt
           if ($p.ExitCode -ne 0) { throw "packaged self-test failed ($($p.ExitCode))" }
@@ -57,7 +57,7 @@ jobs:
       - name: Zip
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/Artale EXP Tracker" -DestinationPath "Artale-EXP-Tracker-Windows.zip"
+          Compress-Archive -Path "dist/Artale EXP Tracker.exe" -DestinationPath "Artale-EXP-Tracker-Windows.zip"
 
       - uses: actions/upload-artifact@v4
         with:

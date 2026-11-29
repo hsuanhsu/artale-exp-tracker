@@ -19,25 +19,20 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data)
 
+# One-file build: the zip contains just "Artale EXP Tracker.exe"
+# (it unpacks itself to a temp folder at launch, so start-up takes a few seconds)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.datas,
     [],
-    exclude_binaries=True,
     name='Artale EXP Tracker',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+    runtime_tmpdir=None,
     console=False,
     icon='assets/AppIcon.ico',
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    name='Artale EXP Tracker',
 )
