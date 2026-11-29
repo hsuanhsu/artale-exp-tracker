@@ -171,14 +171,51 @@ _SIMPLIFIED = str.maketrans({"剑": "劍", "战": "戰", "骑": "騎", "师": "�
                              "龙": "龍", "黑": "黑", "毒": "毒", "雷": "雷", "见": "見", "习": "習"})
 
 
-def parse_job(lines: list[tuple[str, float]]) -> str | None:
-    """Find the job name (e.g. 刺客) next to the level box in the status bar."""
-    for text, _y in lines:
-        clean = text.replace(" ", "").translate(_SIMPLIFIED)
-        for job in JOBS:
-            if job in clean:
-                return job
-    return None
+def parse_job(lines: list) -> str | None:
+    """The job name shown next to the level box in the status bar (e.g. 刺客).
+
+    Read by position, so any job works: the LV box sits at the far left; to its right
+    is a short column with the job on top and the character name below. The job is
+    the short text line in that column above the LV box's middle. `lines` come from
+    vision_lines(..., with_boxes=True); boxes are relative to the whole image.
+    Stray strokes OCR picks up from the box border are trimmed ("一烈焰巫師" -> 烈焰巫師).
+    """
+    boxed = [ln for ln in lines if len(ln) == 3]
+    lv = next((ln for ln in boxed if "LV" in ln[0].upper().replace(" ", "") and ln[2][0] < 0.1), None)
+
+    def short_cjk_line(ln):
+        x0, y0, x1, y1 = ln[2]
+        return (len(_CJK_RE.findall(ln[0])) >= 2 and x0 < 0.25 and (x1 - x0) < 0.15
+                and not any(k in ln[0].upper() for k in ("HP", "MP", "EXP", "LV")))
+
+    cands = [ln for ln in boxed if short_cjk_line(ln)]
+    if lv:
+        lx0, ly0, lx1, ly1 = lv[2]
+        mid, tall = (ly0 + ly1) / 2, (ly1 - ly0)
+        cands = [ln for ln in cands
+                 if ln[2][0] >= lx1 - 0.01                       # right of the LV box
+                 and (ln[2][1] + ln[2][3]) / 2 < mid              # above its middle (name is below)
+                 and ln[2][3] > ly0 - tall]                       # but not way above (chat line)
+        pick = max(cands, key=lambda ln: ln[2][3], default=None)  # the one nearest the box
+    else:
+        # No LV box found: the upper of a job/name pair in the same column
+        cands.sort(key=lambda ln: ln[1])
+        pick = cands[0] if len(cands) >= 2 and abs(cands[0][2][0] - cands[1][2][0]) < 0.02 else None
+        if pick is None:
+            for ln in cands:  # last resort: a line that is clearly a known job
+                if any(j in _clean_job(ln[0]) for j in JOBS):
+                    pick = ln
+                    break
+    if not pick:
+        return None
+    name = _clean_job(pick[0])
+    # Use exactly what's written; the known list never shortens a name ("星光遊俠" stays)
+    return name if 2 <= len(name) <= 8 else None
+
+
+def _clean_job(text: str) -> str:
+    t = "".join(_CJK_RE.findall(text.translate(_SIMPLIFIED)))
+    return t.lstrip("一丨")
 
 
 def _ocr_text_variants(img: "Image.Image") -> list[str]:
@@ -452,7 +489,8 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
         if read_map:
             game_info["map"] = read_map_name(img_path)
             bx, by, bw, bh = status_bar_roi(game_info)
-            game_info["job"] = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True))
+            game_info["job"] = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True,
+                                                      with_boxes=True))
 
         texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info))]
 

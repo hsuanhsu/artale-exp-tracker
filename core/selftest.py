@@ -59,7 +59,7 @@ def run(require_chinese: bool = False) -> int:
         meso_lines = ocr.vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bh), chinese=True)
         print("  raw messages:", [s for s, _ in meso_lines])
         meso = ocr.parse_meso_lines(meso_lines)
-        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True))
+        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True, with_boxes=True))
         zh_ok = meso == [107, 93] and job == "刺客"
         print(f"[{'OK' if zh_ok else ('FAIL' if require_chinese else 'WARN')}] chinese: meso={meso} job={job}")
         if require_chinese:
@@ -95,7 +95,7 @@ def _small_window() -> bool:
         bar = [s for s, _ in ocr.vision_lines(path, roi=(bx, by, bw, bh))]
         print("  raw small-window status bar:", bar)
         r = ocr.parse_vision_results(bar)
-        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True))
+        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True, with_boxes=True))
         ok = r.exp_current == 140157 and r.exp_percent == 64.7 and r.level == 37
         print(f"[{'OK' if ok else 'FAIL'}] small window: level={r.level} exp={r.exp_current} pct={r.exp_percent} job={job}")
         return ok
