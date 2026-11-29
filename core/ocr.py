@@ -163,13 +163,24 @@ def parse_meso_lines(lines: list) -> list[int]:
 MESO_ROI_X = 0.55  # pickup messages sit on the right side of the screen
 
 
+MESO_DEBUG: list = []  # raw OCR text per variant from the last read (for self-test / diagnostics)
+
+
 def read_meso_lines_best(path: str, game: dict) -> list[int]:
-    """Read the pickup-message area as-is and with boosted contrast; keep the reading
-    that found more pickups (faded text over bright scenery often needs the boost)."""
+    """Read the pickup-message area a few ways and keep the reading that found the most
+    pickups. The messages are light, semi-transparent text over the game scene:
+      plain    - as captured (enlarged)
+      boosted  - contrast stretched
+      inverted - boosted, then inverted: the text becomes dark on a light background,
+                 which Windows OCR reads far better than light text
+    """
     from PIL import ImageOps
     bar = status_bar_roi(game)[3]
     roi = (MESO_ROI_X, 0.2, 1.0 - MESO_ROI_X, 0.8 - bar)
-    best = parse_meso_lines(vision_lines(path, roi=roi, chinese=True, with_boxes=True))
+    MESO_DEBUG.clear()
+    lines = vision_lines(path, roi=roi, chinese=True, with_boxes=True)
+    MESO_DEBUG.append(("plain", [ln[0] for ln in lines]))
+    best = parse_meso_lines(lines)
     with Image.open(path) as im:
         W, H = im.size
         box = (int(roi[0] * W), int(roi[1] * H), int((roi[0] + roi[2]) * W), int((roi[1] + roi[3]) * H))
@@ -177,14 +188,19 @@ def read_meso_lines_best(path: str, game: dict) -> list[int]:
         factor = min(4.0, getattr(backend, "OCR_TARGET_HEIGHT", 0) / max(1, H))
         if factor > 1.05:
             boosted = boosted.resize((int(boosted.width * factor), int(boosted.height * factor)), Image.LANCZOS)
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        boosted.save(tmp_path)
-        alt = parse_meso_lines(vision_lines(tmp_path, chinese=True, with_boxes=True, enlarge=False))
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)
-    return alt if len(alt) > len(best) else best
+    for name, img in (("boosted", boosted), ("inverted", ImageOps.invert(boosted))):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            img.save(tmp_path)
+            lines = vision_lines(tmp_path, chinese=True, with_boxes=True, enlarge=False)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+        MESO_DEBUG.append((name, [ln[0] for ln in lines]))
+        alt = parse_meso_lines(lines)
+        if len(alt) > len(best):
+            best = alt
+    return best
 
 
 def read_meso_pickups(game: dict) -> list[int] | None:

@@ -125,6 +125,9 @@ def _small_window() -> bool:
         print(f"[{'OK' if ok_exp else 'FAIL'}] small window EXP: exp={r.exp_current} pct={r.exp_percent}")
         print(f"[{'OK' if ok_lv else 'FAIL'}] small window level box: {level}")
         print(f"[{'OK' if ok_meso else 'FAIL'}] small window faded pickups: {meso}")
+        if not ok_meso:
+            for name, texts in ocr.MESO_DEBUG:
+                print(f"    {name}: {texts}")
         print(f"[{'OK' if job == '烈焰巫師' else 'WARN'}] small window job: {job}")
         return ok_exp and ok_lv and ok_meso
     finally:
