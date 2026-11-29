@@ -212,6 +212,19 @@ _job_memory = _Remember()
 # only that strip, so monsters walking past above it don't count as a change
 STATUS_TEXT_STRIP = (0.0, 0.92, 1.0, 0.08)
 
+def count_meso_like_rows(lines: list) -> int:
+    """Rows that look like a meso pickup ("…獲得楓幣 (+N)") whether or not the amount
+    was readable: says 獲得 / has a meso-like character, and isn't an EXP or item line."""
+    n = 0
+    for text, _y in _merge_rows(lines):
+        clean = text.replace(" ", "")
+        if any(k in clean for k in _NOT_MESO):
+            continue
+        if any(c in clean for c in _MESO_CHARS) or "獲" in clean or "得" in clean:
+            n += 1
+    return n
+
+
 MESO_ROI_X = 0.65  # pickup messages are right-aligned on the right side of the screen
 MESO_ROI_TOP = 0.25
 
@@ -242,6 +255,7 @@ def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
             crop = crop.resize((int(crop.width * factor), int(crop.height * factor)), Image.LANCZOS)
         boosted = ImageOps.autocontrast(crop.convert("L"), cutoff=2)
         variants = (("boosted", boosted), ("inverted", ImageOps.invert(boosted)), ("plain", crop.convert("RGB")))
+    best: list[int] = []
     for name, img in variants:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
             tmp_path = tmp.name
@@ -252,12 +266,16 @@ def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
             Path(tmp_path).unlink(missing_ok=True)
         if lines is None:
             MESO_DEBUG.append((name, "skipped (OCR busy)"))
-            return None
+            return best or None
         MESO_DEBUG.append((name, [ln[0] for ln in lines]))
         found = parse_meso_lines(lines)
-        if found:
+        if len(found) > len(best):
+            best = found
+        # Stop once every row that looks like a pickup gave an amount; otherwise
+        # (garbled digits like "一 4 8") try the next treatment and keep the best
+        if found and len(found) >= count_meso_like_rows(lines):
             return found
-    return []
+    return best
 
 
 def read_meso_pickups(game: dict) -> list[int] | None:
