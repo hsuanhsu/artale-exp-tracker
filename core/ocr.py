@@ -105,7 +105,16 @@ def ocr_status() -> str | None:
 
 
 _MESO_RE = re.compile(r"[楓枫][幣币弊帶幤敝]?.{0,4}?\+\s*([\d,]{1,9})")
-_MAP_SKIP = ("小地圖", "小地图", "WORLD", "世界")
+_MAP_SKIP = ("小地圖", "小地图", "地圖", "地图", "WORLD", "世界")
+
+
+def _is_minimap_chrome(text: str) -> bool:
+    """The minimap's own header/buttons ("小地圖", "WORLD"), also when OCR only
+    catches part of it (Windows read "小地圖" as "小地")."""
+    t = text.replace(" ", "")
+    up = t.upper()
+    return (t.startswith("小地") or any(s in t for s in _MAP_SKIP)
+            or "WOR" in up or "WOF" in up or "ORLD" in up)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -224,7 +233,7 @@ def read_map_name(image_path: str, roi=(0.0, 0.0, 0.35, 0.25)) -> str | None:
     OCR text so the expensive path only runs when the map changes.
     """
     lines = vision_lines(image_path, roi=roi, chinese=True, with_boxes=True)
-    lines = [ln for ln in lines if not any(s in ln[0] for s in _MAP_SKIP)]
+    lines = [ln for ln in lines if not _is_minimap_chrome(ln[0])]
     region_idx = next((i for i, ln in enumerate(lines) if len(_CJK_RE.findall(ln[0])) >= 2), None)
     if region_idx is None:
         return None
@@ -254,7 +263,7 @@ def read_map_name(image_path: str, roi=(0.0, 0.0, 0.35, 0.25)) -> str | None:
 def parse_map_name(lines: list[tuple[str, float]]) -> str | None:
     for text, _y in lines:
         name = text.strip()
-        if any(s in name for s in _MAP_SKIP):
+        if _is_minimap_chrome(name):
             continue
         if len(_CJK_RE.findall(name)) >= 2:
             return name

@@ -27,9 +27,10 @@ except ImportError:  # pragma: no cover
     AVAILABLE = False
     logger.warning("pywin32 / mss not available")
 
-# Height of the bottom status bar as a fraction of the window height (a little
-# generous compared with macOS, since the exact UI scale on Windows varies)
-STATUS_BAR_FRAC = 0.12
+# Height of the bottom status bar as a fraction of the window height. Generous on
+# Windows: the UI scale depends on resolution and display scaling, and reading a
+# taller strip costs little (only "LV" / "EXP ...%" patterns are used).
+STATUS_BAR_FRAC = 0.2
 
 _TITLE_KEYS = ("MapleStory", "maplestory", "MAPLESTORY")
 

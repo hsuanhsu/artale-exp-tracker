@@ -502,6 +502,19 @@ class MainWindow(QMainWindow):
         theme_row.addStretch()
         layout.addLayout(theme_row)
 
+        # Diagnostics: a zip of what the app sees, for bug reports
+        diag_row = QHBoxLayout()
+        diag_btn = QPushButton("匯出診斷資料")
+        diag_btn.setObjectName("resetBtn")
+        diag_btn.setToolTip("遊戲數字讀不到時按這裡，把產生的檔案傳給開發者")
+        diag_btn.clicked.connect(self._export_diagnostics)
+        diag_row.addWidget(diag_btn)
+        diag_hint = QLabel("讀不到數字時，開著遊戲按這裡")
+        diag_hint.setStyleSheet("color: #808080; font-size: 11px;")
+        diag_row.addWidget(diag_hint)
+        diag_row.addStretch()
+        layout.addLayout(diag_row)
+
         # Credits footer (plain text)
         footer = QLabel(f"v{APP_VERSION} · Made by @hsuanhsu")
         footer.setStyleSheet("color: #6c7080; font-size: 10px; padding-top: 4px;")
@@ -787,6 +800,22 @@ class MainWindow(QMainWindow):
             return
         if rec["duration_s"] >= 60 and (rec["exp_gained"] > 0 or rec["gold_earned"] > 0):
             history.upsert(rec)
+
+    @pyqtSlot()
+    def _export_diagnostics(self):
+        if not find_game_window():
+            self._status_label.setText("找不到遊戲視窗：請先開啟遊戲再按「匯出診斷資料」")
+            return
+        self._status_label.setText("正在匯出診斷資料…（約 5 秒）")
+        QApplication.processEvents()
+        try:
+            from core.diagnose import export
+            path = export()
+            self._status_label.setText(
+                f"已存到「下載項目」：{path.name}\n裡面的遊戲截圖可能有角色名稱，傳送前可先確認")
+        except Exception as e:
+            self._status_label.setText(f"匯出失敗：{e}")
+        self.setFixedHeight(self.sizeHint().height())  # room for the two-line message
 
     @pyqtSlot()
     def _show_history(self):
