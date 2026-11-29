@@ -9,6 +9,10 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 S = 1024
 out = sys.argv[1]
+# --full-bleed: a plain square filling the canvas, for macOS 26+, which applies its
+# own rounded mask (an icon with its own rounded corners and transparent margin gets
+# shrunk onto a grey tile). Without it: the rounded, shadowed version (Windows .ico).
+FULL_BLEED = "--full-bleed" in sys.argv
 SUP = "/System/Library/Fonts/Supplemental/"
 PINK = (238, 92, 132)
 PINK_DARK = (214, 64, 108)
@@ -82,10 +86,11 @@ def blossom(draw, cx, cy, r, color):
 img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 
 # --- plate ---
-P, R, off = 824, 185, (S - 824) // 2
-shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-ImageDraw.Draw(shadow).rounded_rectangle([off, off + 14, off + P, off + P + 14], R, fill=(120, 40, 70, 90))
-img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(18)))
+P, R, off = (S, 0, 0) if FULL_BLEED else (824, 185, (S - 824) // 2)
+if not FULL_BLEED:
+    shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle([off, off + 14, off + P, off + P + 14], R, fill=(120, 40, 70, 90))
+    img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(18)))
 
 plate = vgrad(P, P, [(0, (140, 214, 245)), (0.45, (250, 246, 250)), (1, (246, 160, 186))])
 deco = Image.new("RGBA", (P, P), (0, 0, 0, 0))

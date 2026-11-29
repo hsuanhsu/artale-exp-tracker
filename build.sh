@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 IDENTITY="Artale Tracker Local Signing"
 APP="dist/Artale EXP Tracker.app"
 
-rm -rf build dist
+# Finder/Spotlight can briefly hold files in dist/, so retry the cleanup once
+rm -rf build dist 2>/dev/null || { sleep 2; rm -rf build dist; }
 .venv/bin/pyinstaller --noconfirm artale_tracker.spec
 codesign --force --deep --sign "$IDENTITY" --identifier com.artale.exptracker "$APP"
 codesign -v --deep "$APP"
