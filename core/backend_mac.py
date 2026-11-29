@@ -78,7 +78,7 @@ def capture_window(game: dict) -> str | None:
     return None
 
 
-def ocr(image_path: str, chinese: bool) -> list[tuple[str, tuple[float, float, float, float]]]:
+def ocr(image_path: str, chinese: bool, low_priority: bool = False) -> list[tuple[str, tuple[float, float, float, float]]]:
     """OCR a whole image. Returns (text, (x0, y0, x1, y1)) per line, box normalised, top-left origin."""
     if not AVAILABLE:
         return []

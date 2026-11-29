@@ -58,7 +58,8 @@ def capture_game_statusbar() -> tuple[str | None, dict | None]:
 
 
 def vision_lines(image_path: str, roi: tuple[float, float, float, float] | None = None,
-                 chinese: bool = False, with_boxes: bool = False, enlarge: bool = True) -> list:
+                 chinese: bool = False, with_boxes: bool = False, enlarge: bool = True,
+                 low_priority: bool = False) -> list | None:
     """OCR an image (optionally a region of it) and return (text, y_from_top) per line.
 
     roi is (x, y, w, h) normalised, measured from the TOP-left of the image.
@@ -83,11 +84,13 @@ def vision_lines(image_path: str, roi: tuple[float, float, float, float] | None 
             part.save(crop_path)
             image_path = crop_path
     try:
-        raw = backend.ocr(image_path, chinese)
+        raw = backend.ocr(image_path, chinese, low_priority=low_priority)
     finally:
         if crop_path:
             Path(crop_path).unlink(missing_ok=True)
 
+    if raw is None:  # skipped: the OCR worker was busy with more important reads
+        return None
     lines = []
     for text, (x0, y0, x1, y1) in raw:
         y_mid = ry + (y0 + y1) / 2 * rh
@@ -114,7 +117,8 @@ def ocr_status() -> str | None:
 # scene, so OCR slips are common: 楓→根/枫, 幣→彤/币, "+"→"1", a row split in two.
 _MESO_CHARS = "楓枫根幣币弊帶幤敝彤碸"
 _NOT_MESO = ("經驗", "驗值", "經", "驗", "其他", "道具", "道身", "其心")
-_MESO_AMOUNT = re.compile(r"[\(（]\s*([+＋]|1(?=\d))?\s*(\d[\d,]{0,8})\s*[\)）]?")
+# "(" then the "+" (often misread: "-", "€", "1"…) then the amount
+_MESO_AMOUNT = re.compile(r"[\(（]\s*([+＋]|1(?=\d)|[^\d\s\)）])?\s*(\d[\d,]{0,8})\s*[\)）]?")
 _MAP_SKIP = ("小地圖", "小地图", "地圖", "地图", "WORLD", "世界")
 
 
@@ -172,41 +176,45 @@ MESO_ROI_X = 0.55  # pickup messages sit on the right side of the screen
 MESO_DEBUG: list = []  # raw OCR text per variant from the last read (for self-test / diagnostics)
 
 
-def read_meso_lines_best(path: str, game: dict) -> list[int]:
-    """Read the pickup-message area a few ways and keep the reading that found the most
-    pickups. The messages are light, semi-transparent text over the game scene:
-      plain    - as captured (enlarged)
-      boosted  - contrast stretched
-      inverted - boosted, then inverted: the text becomes dark on a light background,
-                 which Windows OCR reads far better than light text
+def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
+    """Read the pickup-message area, trying a few image treatments in order and stopping
+    at the first that finds pickups. The messages are light, semi-transparent text over
+    the game scene:
+      boosted  - contrast stretched (reads best on both macOS and Windows)
+      inverted - boosted, then inverted: dark text on a light background
+      plain    - as captured
+    Reads are low priority: returns None if they were skipped because the OCR worker
+    was busy (Windows), so EXP reading is never delayed by pickups.
     """
     from PIL import ImageOps
     bar = status_bar_roi(game)[3]
     roi = (MESO_ROI_X, 0.2, 1.0 - MESO_ROI_X, 0.8 - bar)
     MESO_DEBUG.clear()
-    lines = vision_lines(path, roi=roi, chinese=True, with_boxes=True)
-    MESO_DEBUG.append(("plain", [ln[0] for ln in lines]))
-    best = parse_meso_lines(lines)
     with Image.open(path) as im:
         W, H = im.size
         box = (int(roi[0] * W), int(roi[1] * H), int((roi[0] + roi[2]) * W), int((roi[1] + roi[3]) * H))
-        boosted = ImageOps.autocontrast(im.crop(box).convert("L"), cutoff=2)
+        crop = im.crop(box)
         factor = min(4.0, getattr(backend, "OCR_TARGET_HEIGHT", 0) / max(1, H))
         if factor > 1.05:
-            boosted = boosted.resize((int(boosted.width * factor), int(boosted.height * factor)), Image.LANCZOS)
-    for name, img in (("boosted", boosted), ("inverted", ImageOps.invert(boosted))):
+            crop = crop.resize((int(crop.width * factor), int(crop.height * factor)), Image.LANCZOS)
+        boosted = ImageOps.autocontrast(crop.convert("L"), cutoff=2)
+        variants = (("boosted", boosted), ("inverted", ImageOps.invert(boosted)), ("plain", crop.convert("RGB")))
+    for name, img in variants:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
             tmp_path = tmp.name
         try:
             img.save(tmp_path)
-            lines = vision_lines(tmp_path, chinese=True, with_boxes=True, enlarge=False)
+            lines = vision_lines(tmp_path, chinese=True, with_boxes=True, enlarge=False, low_priority=True)
         finally:
             Path(tmp_path).unlink(missing_ok=True)
+        if lines is None:
+            MESO_DEBUG.append((name, "skipped (OCR busy)"))
+            return None
         MESO_DEBUG.append((name, [ln[0] for ln in lines]))
-        alt = parse_meso_lines(lines)
-        if len(alt) > len(best):
-            best = alt
-    return best
+        found = parse_meso_lines(lines)
+        if found:
+            return found
+    return []
 
 
 def read_meso_pickups(game: dict) -> list[int] | None:
@@ -243,6 +251,9 @@ _DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "U": "0", "u": "0", "D": "0", "Q
                             "B": "8", "Z": "2", "z": "2", "G": "6", "T": "7"})
 
 
+_level_cache: dict[bytes, int] = {}
+
+
 def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | None]:
     """Read the level from the orange digit squares next to "LV." (bottom-left).
 
@@ -274,6 +285,10 @@ def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | Non
     from PIL import ImageFilter, ImageOps
     norm = ((left + x0) / W, (top + y0) / H, (left + x1) / W, (top + y1) / H)
     mask = _close_digit_gaps(mask)
+    # The digits only change on level-up: same-looking box -> same number, no OCR
+    key = mask.resize((48, 16)).point(lambda v: 255 if v > 128 else 0).tobytes()
+    if key in _level_cache:
+        return _level_cache[key], norm
     # Try a few sizes: OCR engines differ in what digit height they read best
     for target, blur in ((140, 1), (90, 0), (200, 1.5), (60, 0)):
         k = max(1.5, target / max(1, mask.height))
@@ -290,6 +305,9 @@ def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | Non
             Path(path).unlink(missing_ok=True)
         digits = "".join(ch for ch in text.translate(_DIGIT_FIX) if ch.isdigit())
         if digits and 1 <= int(digits) <= 200:
+            if len(_level_cache) > 50:
+                _level_cache.clear()
+            _level_cache[key] = int(digits)
             return int(digits), norm
     return None, norm
 

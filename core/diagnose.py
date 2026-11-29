@@ -20,8 +20,11 @@ from core.version import APP_VERSION
 
 
 def _region_report(path: str, name: str, roi, chinese: bool) -> list[str]:
-    lines = ocr.vision_lines(path, roi=roi, chinese=chinese)
-    out = [f"[{name}] roi={tuple(round(v, 3) for v in roi)} chinese={chinese} lines={len(lines)}"]
+    import time
+    t0 = time.perf_counter()
+    lines = ocr.vision_lines(path, roi=roi, chinese=chinese) or []
+    ms = (time.perf_counter() - t0) * 1000
+    out = [f"[{name}] roi={tuple(round(v, 3) for v in roi)} chinese={chinese} lines={len(lines)} ({ms:.0f} ms)"]
     out += [f"    y={y:.3f}  {text!r}" for text, y in lines]
     return out
 
@@ -78,7 +81,10 @@ def export(out_dir: Path | None = None) -> Path:
                 info.append(f"parsed map: {ocr.read_map_name(img)}")
                 lv, lv_box = ocr.read_level_box(img, game)
                 info.append(f"level box: {lv} at {lv_box}")
-                info.append(f"pickups (best of plain/boosted): {ocr.read_meso_lines_best(img, game)}")
+                import time
+                t0 = time.perf_counter()
+                meso = ocr.read_meso_lines_best(img, game)
+                info.append(f"pickups: {meso} ({(time.perf_counter() - t0) * 1000:.0f} ms) {ocr.MESO_DEBUG}")
                 bx2, by2, bw2, bh2 = ocr.status_bar_roi(game)
                 info.append("parsed job: " + str(ocr.parse_job(
                     ocr.vision_lines(img, roi=(0.0, by2, 0.45, bh2), chinese=True, with_boxes=True), lv_box=lv_box)))

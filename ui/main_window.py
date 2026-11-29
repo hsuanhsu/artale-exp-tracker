@@ -537,7 +537,8 @@ class MainWindow(QMainWindow):
         self._ui_timer.timeout.connect(self._refresh_overlay)
 
         self._meso_timer = QTimer(self)
-        self._meso_timer.setInterval(1200)
+        # Windows OCR is slower; read pickups less often there so EXP reads aren't delayed
+        self._meso_timer.setInterval(2000 if IS_WIN else 1200)
         self._meso_timer.timeout.connect(self._sample_meso)
 
         self._game_timer = QTimer(self)

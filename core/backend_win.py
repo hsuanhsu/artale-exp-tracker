@@ -253,10 +253,37 @@ def _cjk(ch: str) -> bool:
     return "一" <= ch <= "鿿"
 
 
-def ocr(image_path: str, chinese: bool) -> list[tuple[str, tuple[float, float, float, float]]]:
-    """OCR a whole image. Returns (text, (x0, y0, x1, y1)) per line, box normalised, top-left origin."""
+_pending = 0
+_pending_lock = __import__("threading").Lock()
+
+
+def _done(_fut):
+    global _pending
+    with _pending_lock:
+        _pending -= 1
+
+
+def ocr(image_path: str, chinese: bool, low_priority: bool = False):
+    """OCR a whole image. Returns (text, (x0, y0, x1, y1)) per line, box normalised, top-left origin.
+
+    All reads share one worker thread. A low-priority read (pickup messages) is skipped,
+    returning None, whenever other reads are queued, so it can never pile up in front
+    of the EXP reading.
+    """
+    global _pending
+    with _pending_lock:
+        if low_priority and _pending > 0:
+            return None
+        _pending += 1
     try:
-        return _pool.submit(_ocr_in_worker, image_path, chinese).result(timeout=15)
+        fut = _pool.submit(_ocr_in_worker, image_path, chinese)
+    except Exception:
+        with _pending_lock:
+            _pending -= 1
+        raise
+    fut.add_done_callback(_done)
+    try:
+        return fut.result(timeout=15)
     except Exception as e:
         logger.error("Windows OCR failed: %s", e)
         return []
