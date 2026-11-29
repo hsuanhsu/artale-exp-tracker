@@ -1,21 +1,18 @@
-"""Artale EXP Tracker — main control + compact floating overlay + skill cooldowns."""
+"""Artale EXP Tracker — main control window + compact floating overlay."""
 
-import subprocess
-import tempfile
+import logging
+import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QPoint, QSize, QTimer, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtGui import QColor, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QPushButton,
     QVBoxLayout,
@@ -23,15 +20,14 @@ from PyQt6.QtWidgets import (
 )
 
 from config.settings import Settings
-from core.cooldown import CooldownManager
-from core.ocr import capture_gold, do_capture_and_ocr, find_game_window
+from core import history
+from core.ocr import do_capture_and_ocr, find_game_window, ocr_status, read_meso_pickups
 from core.tracker import Tracker
 from ui.styles import DARK_THEME
 from ui.themes import THEME_NAMES, get_overlay_stylesheet, get_theme
+from ui import icons
+from ui.history_window import HistoryWindow
 from ui.toggle_switch import ToggleSwitch
-
-ICON_DIR = Path.home() / ".artale-tracker" / "skill_icons"
-
 
 def fmt(n: float) -> str:
     if isinstance(n, float):
@@ -47,42 +43,35 @@ def fmt_wan(n: float) -> str:
         return f"{v / 100_000_000:,.2f}e"
     if av >= 10_000:  # W = 萬
         return f"{v / 10_000:,.1f}W"
-    return fmt(v)
+    return f"{int(round(v)):,}"
 
 
-def capture_skill_icon(slot_index: int) -> str | None:
-    """Let user select a skill icon from screen. Returns saved path or None."""
-    ICON_DIR.mkdir(parents=True, exist_ok=True)
-    save_path = str(ICON_DIR / f"skill_{slot_index}.png")
+OVERLAY_WIDTH = 470
 
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
 
+def _btn_style(color: str, bg: str = "rgba(60,60,70,200)", hover: str = "rgba(80,80,90,220)") -> str:
+    return (
+        f"QPushButton {{ background: {bg}; color: {color}; font-size: 12px; "
+        f"border: 1px solid {color}; border-radius: 4px; padding: 2px 5px; }}"
+        f"QPushButton:hover {{ background: {hover}; }}"
+    )
+
+
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+
+
+def _set_accessory_mode(on: bool):
+    """Accessory apps (no Dock icon) can float windows over another app's full-screen Space."""
+    if not IS_MAC:
+        return
     try:
-        result = subprocess.run(
-            ["screencapture", "-i", "-x", tmp_path],
-            capture_output=True, timeout=60,
-        )
-        if result.returncode != 0 or not Path(tmp_path).exists():
-            return None
-        if Path(tmp_path).stat().st_size < 100:
-            return None
-
-        # Resize to 40x40 icon
-        from PIL import Image
-        img = Image.open(tmp_path)
-        img = img.resize((40, 40), Image.LANCZOS)
-        img.save(save_path)
-        return save_path
+        from AppKit import NSApp
+        NSApp.setActivationPolicy_(1 if on else 0)  # 1=Accessory, 0=Regular
+        if not on:
+            NSApp.activateIgnoringOtherApps_(True)
     except Exception:
-        return None
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)
-
-
-def get_skill_icon_path(slot_index: int) -> str | None:
-    path = ICON_DIR / f"skill_{slot_index}.png"
-    return str(path) if path.exists() else None
+        pass
 
 
 # ═══════════════════════════════════════════════════════
@@ -93,26 +82,28 @@ class FloatingOverlay(QWidget):
 
     request_show_settings = pyqtSignal()
     request_stop = pyqtSignal()
+    request_pause = pyqtSignal()
+    request_reset = pyqtSignal()
+    request_history = pyqtSignal()
+    request_save = pyqtSignal()
 
-    def __init__(self, cooldown_mgr: CooldownManager, tracker=None,
+    def __init__(self, tracker=None,
                  theme_name: str = "Dark", show_exp=True, show_gold=True,
-                 show_cooldown=True, parent=None):
+                 parent=None):
         super().__init__(parent)
         self._drag_pos: QPoint | None = None
-        self._cd_mgr = cooldown_mgr
         self._tracker = tracker
-        self._flash_state = False
         self._theme = get_theme(theme_name)
         self._show_exp = show_exp
         self._show_gold = show_gold
-        self._show_cooldown = show_cooldown
+        self._waiting = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setFixedWidth(380)
+        self.setFixedWidth(OVERLAY_WIDTH)
         self.setStyleSheet(get_overlay_stylesheet(theme_name))
         self._build_ui()
 
@@ -128,31 +119,42 @@ class FloatingOverlay(QWidget):
 
         t = self._theme
 
-        # ── Top control bar (gear + stop) ──
+        # ── Top control bar ──
         ctrl_row = QHBoxLayout()
         ctrl_row.setContentsMargins(0, 0, 0, 0)
-        ctrl_row.setSpacing(4)
+        ctrl_row.setSpacing(3)
         ctrl_row.addStretch()
 
-        gear_btn = QPushButton("⚙ 設定")
-        gear_btn.setFixedHeight(24)
-        gear_btn.setStyleSheet(
-            "QPushButton { background: rgba(60,60,70,200); color: #f0c040; font-size: 12px; "
-            "border: 1px solid #f0c040; border-radius: 4px; padding: 2px 10px; }"
-            "QPushButton:hover { background: rgba(80,80,90,220); }"
-        )
-        gear_btn.clicked.connect(self.request_show_settings.emit)
-        ctrl_row.addWidget(gear_btn)
+        def make_btn(text, icon, color, bg="rgba(60,60,70,200)", hover="rgba(80,80,90,220)", tip=""):
+            b = QPushButton(text)
+            b.setIcon(icon)
+            b.setIconSize(QSize(14, 14))
+            b.setFixedHeight(26)
+            b.setToolTip(tip)
+            b.setStyleSheet(_btn_style(color, bg, hover))
+            ctrl_row.addWidget(b)
+            return b
 
-        stop_btn = QPushButton("■ 停止")
-        stop_btn.setFixedHeight(24)
-        stop_btn.setStyleSheet(
-            "QPushButton { background: rgba(70,30,30,200); color: #ff6b6b; font-size: 12px; "
-            "border: 1px solid #ff6b6b; border-radius: 4px; padding: 2px 10px; }"
-            "QPushButton:hover { background: rgba(90,40,40,220); }"
-        )
-        stop_btn.clicked.connect(self.request_stop.emit)
-        ctrl_row.addWidget(stop_btn)
+        make_btn("歷史紀錄", icons.records(), "#f0c040", tip="看歷史紀錄（再按一次關閉）").clicked.connect(
+            self.request_history.emit)
+        make_btn("設定", icons.settings(), "#f0c040", tip="設定（再按一次關閉）").clicked.connect(
+            self.request_show_settings.emit)
+
+        self._pause_btn = make_btn("暫停", icons.pause(), "#9ecbff")
+        self._pause_btn.clicked.connect(self.request_pause.emit)
+        self.set_paused(False)
+
+        self._reset_btn = make_btn("重置", icons.reset(), "#dddddd",
+                                   tip="把目前的數據存成一筆紀錄，歸零後等你按「開始」")
+        self._reset_btn.clicked.connect(self.request_reset.emit)
+
+        make_btn("停止", icons.stop(), "#ff6b6b", bg="rgba(70,30,30,200)", hover="rgba(90,40,40,220)",
+                 tip="結束追蹤並關閉懸浮框").clicked.connect(self.request_stop.emit)
+        make_btn("寫紀錄", icons.save(), "#f0c040",
+                 tip="把目前的數據寫進歷史紀錄，不會歸零；之後再按或停止時會更新同一筆").clicked.connect(self.request_save.emit)
+        make_btn("截圖", icons.camera(), "#f0c040",
+                 tip="截圖懸浮框（存到「下載項目」並複製到剪貼簿）").clicked.connect(self.take_screenshot)
+        self._ctrl_height = 26
 
         layout.addLayout(ctrl_row)
 
@@ -167,6 +169,11 @@ class FloatingOverlay(QWidget):
         self._level_label.setStyleSheet(f"color: {t['accent']}; font-size: 17px; font-weight: bold;")
         exp_layout.addWidget(self._level_label)
 
+        self._paused_label = QLabel("⏸ 已暫停：經驗與時間不計算")
+        self._paused_label.setStyleSheet("color: #9ecbff; font-size: 13px; font-weight: bold;")
+        self._paused_label.setVisible(False)
+        exp_layout.addWidget(self._paused_label)
+
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         lbl = QLabel("EXP/分")
@@ -178,8 +185,12 @@ class FloatingOverlay(QWidget):
         row2.addStretch()
         exp_layout.addLayout(row2)
 
-        self._proj_label = QLabel("10分: 0  |  60分: 0")
-        self._proj_label.setStyleSheet(f"color: {t['green']}; font-size: 16px; font-weight: bold;")
+        self._acc_label = QLabel("近10分實得: 0  |  近60分實得: 0")
+        self._acc_label.setStyleSheet(f"color: {t['green']}; font-size: 16px; font-weight: bold;")
+        exp_layout.addWidget(self._acc_label)
+
+        self._proj_label = QLabel("預估 10分: 0  |  60分: 0")
+        self._proj_label.setStyleSheet(f"color: {t['green']}; font-size: 13px;")
         exp_layout.addWidget(self._proj_label)
 
         self._eta_label = QLabel("升級：剩 -- EXP，約 --")
@@ -196,102 +207,101 @@ class FloatingOverlay(QWidget):
         # ── Gold Section ──
         self._gold_section = QWidget()
         self._gold_section.setStyleSheet("background: transparent;")
-        gold_layout = QHBoxLayout(self._gold_section)
-        gold_layout.setContentsMargins(0, 0, 0, 0)
-        gold_layout.setSpacing(6)
-        self._gold_label = QLabel("💰 開啟背包後點記錄")
-        self._gold_label.setStyleSheet(f"color: {t['accent']}; font-size: 13px;")
-        self._gold_label.setWordWrap(True)
+        gold_layout = QVBoxLayout(self._gold_section)
+        gold_layout.setContentsMargins(0, 2, 0, 0)
+        gold_layout.setSpacing(2)
+        self._gold_label = QLabel("💰 +0")
+        self._gold_label.setStyleSheet(f"color: {t['accent']}; font-size: 15px; font-weight: bold;")
+        self._gold_label.setWordWrap(False)
         gold_layout.addWidget(self._gold_label)
-        gold_layout.addStretch()
-        self._gold_btn = QPushButton("記錄金幣")
-        self._gold_btn.setFixedHeight(22)
-        self._gold_btn.setStyleSheet(
-            "QPushButton { background: rgba(60,50,20,180); color: #f0c040; "
-            "border: 1px solid #f0c040; border-radius: 4px; font-size: 11px; padding: 2px 8px; }"
-            "QPushButton:hover { background: rgba(80,70,30,200); }"
-        )
-        self._gold_btn.clicked.connect(self._on_record_gold)
-        gold_layout.addWidget(self._gold_btn)
+        self._gold_hint = QLabel("自動讀「已獲得楓幣」訊息累加・僅供參考，可能有誤差")
+        self._gold_hint.setStyleSheet(f"color: {t['muted']}; font-size: 11px;")
+        gold_layout.addWidget(self._gold_hint)
 
         self._gold_section.setVisible(self._show_gold)
         layout.addWidget(self._gold_section)
 
-        # ── Skill Cooldowns Section ──
-        self._cd_section = QWidget()
-        self._cd_section.setStyleSheet("background: transparent;")
-        cd_layout = QHBoxLayout(self._cd_section)
-        cd_layout.setContentsMargins(0, 4, 0, 0)
-        cd_layout.setSpacing(8)
-        self._cd_widgets = []
-        for i in range(4):
-            w = self._make_cd_widget(i)
-            cd_layout.addWidget(w)
+    def set_paused(self, paused: bool, waiting: bool = False):
+        if paused:
+            self._pause_btn.setText("開始")
+            self._pause_btn.setIcon(icons.play())
+            self._pause_btn.setStyleSheet(_btn_style("#80ff80", "rgba(30,70,40,220)", "rgba(40,90,50,230)"))
+        else:
+            self._pause_btn.setText("暫停")
+            self._pause_btn.setIcon(icons.pause())
+            self._pause_btn.setStyleSheet(_btn_style("#9ecbff"))
+        self._waiting = paused and waiting
+        if hasattr(self, "_paused_label"):
+            self._refresh_paused_label()
+            self._paused_label.setVisible(paused)
 
-        self._cd_section.setVisible(self._show_cooldown)
-        layout.addWidget(self._cd_section)
+    def _refresh_paused_label(self, warn: str = ""):
+        orange = "color: #ffb347; font-size: 13px; font-weight: bold;"
+        blue = "color: #9ecbff; font-size: 13px; font-weight: bold;"
+        if warn:
+            text, style = warn, orange
+        elif self._waiting:
+            text, style = "▶ 按「開始」開始計算", blue
+        else:
+            text, style = "⏸ 已暫停：經驗與時間不計算", blue
+        self._paused_label.setText(text)
+        self._paused_label.setStyleSheet(style)
+        self._paused_label.setWordWrap(True)
 
-    def _make_cd_widget(self, index: int) -> QWidget:
-        SZ = 80  # full widget size
-        ICON_SZ = 64  # icon fills most of the box
-        container = QWidget()
-        container.setFixedSize(SZ, SZ)
-        container.setStyleSheet(
-            "QWidget { background-color: rgba(30, 33, 40, 160); border-radius: 6px; }"
-        )
+    def flash_notice(self, text: str, ms: int = 4000):
+        """Show a short message in the status line, then restore it."""
+        self._paused_label.setVisible(True)
+        self._refresh_paused_label(warn=text)
+        QTimer.singleShot(ms, self._restore_paused_label)
 
-        # Icon: nearly fills the box
-        icon_label = QLabel(container)
-        icon_label.setFixedSize(ICON_SZ, ICON_SZ)
-        icon_label.move((SZ - ICON_SZ) // 2, 0)
-        icon_label.setStyleSheet("background: transparent;")
-        icon_label.setScaledContents(True)
-        icon_path = get_skill_icon_path(index)
-        if icon_path:
-            icon_label.setPixmap(QPixmap(icon_path))
+    def _restore_paused_label(self):
+        self._refresh_paused_label()
+        self._paused_label.setVisible(bool(self._tracker and self._tracker.paused))
 
-        # Key badge: top-right, visible
-        key_label = QLabel(container)
-        key_label.setFixedSize(22, 18)
-        key_label.move(SZ - 24, 1)
-        key_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        key_label.setStyleSheet(
-            "background: rgba(0,0,0,180); color: #ccc; font-size: 11px; "
-            "font-weight: bold; border-radius: 3px;"
-        )
+    def set_sections(self, show_exp: bool, show_gold: bool):
+        """Apply the settings' module switches live."""
+        self._show_exp, self._show_gold = show_exp, show_gold
+        self._exp_section.setVisible(show_exp)
+        self._gold_section.setVisible(show_gold)
+        self.adjustSize()
 
-        # Cooldown text: centered over the icon
-        cd_label = QLabel(container)
-        cd_label.setFixedSize(SZ, 24)
-        cd_label.move(0, SZ - 24)
-        cd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        cd_label.setStyleSheet(
-            "color: #e0e0e0; font-size: 16px; font-weight: bold; "
-            "background: rgba(0,0,0,140); border-bottom-left-radius: 6px; "
-            "border-bottom-right-radius: 6px;"
-        )
+    @pyqtSlot()
+    def take_screenshot(self):
+        """Save the overlay (without the button row) to ~/Downloads and copy it.
 
-        self._cd_widgets.append({
-            "container": container,
-            "icon": icon_label,
-            "key": key_label,
-            "cd": cd_label,
-        })
-        return container
-
-    def refresh_icons(self):
-        for i, w in enumerate(self._cd_widgets):
-            icon_path = get_skill_icon_path(i)
-            if icon_path:
-                w["icon"].setPixmap(QPixmap(icon_path))
+        The overlay's background is see-through; captured on its own it would sit on
+        Qt's grey window base and look washed out. Paint it on a solid dark base in
+        the theme's colour instead, so it looks like it does over the game.
+        """
+        top = self.layout().contentsMargins().top() + self._ctrl_height + 2
+        w, h = self.width(), self.height() - top
+        dpr = self.devicePixelRatioF() or 2.0
+        pix = QPixmap(int(w * dpr), int(h * dpr))
+        pix.setDevicePixelRatio(dpr)
+        r, g, b = (int(x) for x in self._theme["bg"].split("(")[1].split(",")[:3])
+        pix.fill(QColor(r, g, b))
+        self.render(pix, QPoint(0, 0), QRegion(0, top, w, h),
+                    QWidget.RenderFlag.DrawChildren)
+        folder = Path.home() / "Downloads"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"exp_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        ok = pix.save(str(path), "PNG")
+        QApplication.clipboard().setPixmap(pix)
+        self.flash_notice(f"已截圖：存到「下載項目」{path.name}，也已複製" if ok else "截圖存檔失敗（已複製到剪貼簿）")
 
     def update_stats(self, stats):
         lv = stats.level if stats.level else "--"
         pct = f"{stats.exp_percent:.2f}" if stats.exp_percent else "--"
         self._level_label.setText(f"LV.{lv} | EXP {pct}%")
         self._exp_rate.setText(fmt_wan(stats.exp_per_min))
+        self._update_gold_display(stats)
+        if stats.elapsed_seconds >= 3600:
+            second = f"近60分實得: {fmt_wan(stats.acc_60min['exp'])}"
+        else:  # under an hour the 60-min window is simply everything so far
+            second = f"本次累計: {fmt_wan(stats.acc_total['exp'])}"
+        self._acc_label.setText(f"近10分實得: {fmt_wan(stats.acc_10min['exp'])}  |  {second}")
         self._proj_label.setText(
-            f"10分: {fmt_wan(stats.exp_10min)}  |  60分: {fmt_wan(stats.exp_60min)}"
+            f"預估 10分: {fmt_wan(stats.exp_10min)}  |  60分: {fmt_wan(stats.exp_60min)}"
         )
         if stats.exp_remaining > 0:
             self._eta_label.setText(
@@ -301,107 +311,30 @@ class FloatingOverlay(QWidget):
             self._eta_label.setText("升級：剩 --，約 --")
         mins = stats.elapsed_seconds // 60
         secs = stats.elapsed_seconds % 60
-        elapsed_str = f"{mins}分{secs}秒 | 資料: {stats.data_count}"
-        if stats.gold_per_min > 0:
-            elapsed_str += f" | 💰{fmt_wan(stats.gold_per_min)}/分"
-        self._elapsed_label.setText(elapsed_str)
+        txt = f"📍{self._tracker.main_map() if self._tracker else '未知'} | 計時 {mins}分{secs}秒 | 資料: {stats.data_count}"
+        if stats.rejected_count:
+            txt += f" | 略過誤讀: {stats.rejected_count}"
+        self._elapsed_label.setText(txt)
 
     @pyqtSlot()
     def _tick(self):
         self._elevate()
-        self._update_cooldowns()
 
-    def _update_cooldowns(self):
-        self._cd_mgr.check_ready()
-        self._cd_mgr.get_newly_ready()
-        self._flash_state = not self._flash_state
+    def reset_gold_display(self):
+        self._update_gold_display()
 
-        for i, slot in enumerate(self._cd_mgr.slots):
-            if i >= len(self._cd_widgets):
-                break
-            w = self._cd_widgets[i]
-
-            if not slot.enabled:
-                w["key"].setText("")
-                w["cd"].setText("")
-                w["container"].setStyleSheet(
-                    "QWidget { background-color: rgba(40, 44, 52, 200); border-radius: 6px; }"
-                )
-                continue
-
-            # Show key badge
-            w["key"].setText(slot.key.upper())
-
-            remaining = slot.remaining
-            if remaining > 0:
-                # Cooling down
-                w["cd"].setText(f"{remaining:.1f}s")
-                w["cd"].setStyleSheet(
-                    "color: #ff6b6b; font-size: 16px; font-weight: bold; background: transparent;"
-                )
-                w["container"].setStyleSheet(
-                    "QWidget { background-color: rgba(80, 30, 30, 200); border-radius: 6px; }"
-                )
-            elif slot.last_used > 0:
-                # Ready — flash
-                if self._flash_state:
-                    w["cd"].setText("OK!")
-                    w["cd"].setStyleSheet(
-                        "color: #80ff80; font-size: 16px; font-weight: bold; background: transparent;"
-                    )
-                    w["container"].setStyleSheet(
-                        "QWidget { background-color: rgba(30, 80, 30, 220); border-radius: 6px; "
-                        "border: 1px solid #80ff80; }"
-                    )
-                else:
-                    w["cd"].setText("OK!")
-                    w["cd"].setStyleSheet(
-                        "color: #60cc60; font-size: 16px; font-weight: bold; background: transparent;"
-                    )
-                    w["container"].setStyleSheet(
-                        "QWidget { background-color: rgba(30, 60, 30, 200); border-radius: 6px; }"
-                    )
-            else:
-                w["cd"].setText("")
-                w["container"].setStyleSheet(
-                    "QWidget { background-color: rgba(40, 44, 52, 200); border-radius: 6px; }"
-                )
-
-    @pyqtSlot()
-    def _on_record_gold(self):
-        """Capture gold from the inventory screen — runs on main thread."""
-        self._gold_label.setText("💰 讀取中...")
-        self._gold_btn.setEnabled(False)
-        QApplication.processEvents()
-
-        amount = capture_gold()
-
-        self._gold_btn.setEnabled(True)
-        if amount is not None and self._tracker:
-            self._tracker.record_gold(amount)
-            self._update_gold_display()
-            self._gold_btn.setText("更新金幣")
-        else:
-            self._gold_label.setText("💰 讀取失敗，請開啟背包")
-
-    def _update_gold_display(self):
-        if not self._tracker or self._tracker.gold_start is None:
+    def _update_gold_display(self, stats=None):
+        if not self._tracker:
             return
-        t = self._tracker
-        if t.gold_current == t.gold_start:
-            self._gold_label.setText(f"💰 起始：{fmt_wan(t.gold_start)}")
-        else:
-            earned = t.gold_current - t.gold_start
-            # Calculate rate
-            import time
-            elapsed_min = (t.gold_timestamp - t.start_time) / 60.0 if t.start_time and t.gold_timestamp else 0
-            rate_min = earned / elapsed_min if elapsed_min > 0 else 0
-            rate_hour = rate_min * 60
-
-            lines = f"💰 +{fmt_wan(earned)}"
-            if rate_min > 0:
-                lines += f"  |  {fmt_wan(rate_min)}/分  |  {fmt_wan(rate_hour)}/時"
-            self._gold_label.setText(lines)
+        tr = self._tracker
+        earned = tr.gold_earned()
+        mins = tr.running_seconds() / 60.0
+        rate_min = earned / mins if mins > 0 else 0
+        text = f"💰 +{fmt_wan(earned)}"
+        if rate_min > 0:
+            text += f"｜{fmt_wan(rate_min)}/分｜{fmt_wan(rate_min * 60)}/時"
+        self._gold_label.setText(text)
+        self._gold_hint.setText(f"自動讀取 {tr.meso.count} 筆・僅供參考，可能有誤差")
 
     def show_at_top_left(self):
         self.move(10, 40)
@@ -409,12 +342,29 @@ class FloatingOverlay(QWidget):
         self._elevate()
 
     def _elevate(self):
+        if IS_WIN:
+            # Keep all our windows out of screen captures, so the overlay can sit on
+            # top of the game without ending up in the image we read.
+            from core.backend_win import exclude_from_capture
+            for w in QApplication.topLevelWidgets():
+                if w.isVisible() and not w.property("_no_capture"):
+                    exclude_from_capture(int(w.winId()))
+                    w.setProperty("_no_capture", True)
+            return
+        if not IS_MAC:
+            return
         try:
-            from AppKit import NSApp, NSFloatingWindowLevel
+            from AppKit import NSApp, NSFloatingWindowLevel, NSPanel
             for w in NSApp.windows():
                 w.setLevel_(NSFloatingWindowLevel + 100)
                 w.setHidesOnDeactivate_(False)
-                w.setCollectionBehavior_(1 << 0 | 1 << 3)
+                # canJoinAllSpaces | stationary | ignoresCycle | fullScreenAuxiliary
+                w.setCollectionBehavior_(1 << 0 | 1 << 4 | 1 << 6 | 1 << 8)
+                if w.isKindOfClass_(NSPanel):
+                    # NonactivatingPanel: clicking the HUD won't pull you out of the game's Space
+                    w.setStyleMask_(w.styleMask() | (1 << 7))
+                if w.isVisible():
+                    w.orderFrontRegardless()
         except Exception:
             pass
 
@@ -434,11 +384,16 @@ class FloatingOverlay(QWidget):
 #  Main Control Window
 # ═══════════════════════════════════════════════════════
 class MainWindow(QMainWindow):
+    _meso_sampled = pyqtSignal(object)
+
     def __init__(self):
         super().__init__()
+        self._meso_sampled.connect(self._on_meso_sampled)
+        self._meso_busy = False
+        self._ocr_ticks = 0
+        self._history_win = None
         self.settings = Settings()
         self.tracker = Tracker()
-        self.cooldown_mgr = CooldownManager()
         self._is_capturing = False
         self._overlay: FloatingOverlay | None = None
         self._drag_pos: QPoint | None = None
@@ -446,8 +401,8 @@ class MainWindow(QMainWindow):
         self._setup_window()
         self._build_ui()
         self.setStyleSheet(DARK_THEME)
+        self.setFixedHeight(self.sizeHint().height())
         self._setup_timers()
-        self._load_skill_config()
 
         pos = self.settings.get("window_pos")
         if pos:
@@ -468,7 +423,7 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setFixedSize(380, 420)
+        self.setFixedWidth(380)
 
     def _build_ui(self):
         central = QWidget()
@@ -507,6 +462,10 @@ class MainWindow(QMainWindow):
         self._stop_btn.clicked.connect(self._on_stop)
         self._stop_btn.setEnabled(False)
         btn_row.addWidget(self._stop_btn)
+        hist_btn = QPushButton("歷史紀錄")
+        hist_btn.setObjectName("resetBtn")
+        hist_btn.clicked.connect(self._show_history)
+        btn_row.addWidget(hist_btn)
         layout.addLayout(btn_row)
 
         # Status
@@ -520,10 +479,10 @@ class MainWindow(QMainWindow):
         toggle_row1.setSpacing(12)
         self._chk_exp = ToggleSwitch("經驗追蹤", self.settings.get("mod_exp", True))
         self._chk_gold = ToggleSwitch("金幣追蹤", self.settings.get("mod_gold", True))
-        self._chk_cooldown = ToggleSwitch("技能冷卻", self.settings.get("mod_cooldown", True))
         toggle_row1.addWidget(self._chk_exp)
         toggle_row1.addWidget(self._chk_gold)
-        toggle_row1.addWidget(self._chk_cooldown)
+        self._chk_exp.toggled.connect(self._apply_live_settings)
+        self._chk_gold.toggled.connect(self._apply_live_settings)
         toggle_row1.addStretch()
         layout.addLayout(toggle_row1)
 
@@ -538,186 +497,9 @@ class MainWindow(QMainWindow):
         self._theme_combo.setCurrentIndex(idx)
         theme_row.addWidget(theme_lbl)
         theme_row.addWidget(self._theme_combo)
+        self._theme_combo.currentIndexChanged.connect(self._apply_live_settings)
         theme_row.addStretch()
         layout.addLayout(theme_row)
-
-        # ── Skill Cooldown Config (shown when cooldown enabled) ──
-        self._skill_section = QWidget()
-        skill_layout = QVBoxLayout(self._skill_section)
-        skill_layout.setContentsMargins(0, 0, 0, 0)
-        skill_layout.setSpacing(4)
-
-        skill_title = QLabel("技能冷卻設定")
-        skill_title.setObjectName("sectionTitle")
-        skill_layout.addWidget(skill_title)
-
-        grid = QGridLayout()
-        grid.setSpacing(6)
-        grid.addWidget(QLabel("圖示"), 0, 0)
-        grid.addWidget(QLabel("按鍵"), 0, 1)
-        grid.addWidget(QLabel("冷卻(秒)"), 0, 2)
-
-        self._skill_inputs = []
-        for i in range(4):
-            icon_btn = QPushButton()
-            icon_btn.setFixedSize(48, 48)
-            icon_path = get_skill_icon_path(i)
-            if icon_path:
-                icon_btn.setIcon(QIcon(icon_path))
-                icon_btn.setIconSize(QSize(40, 40))
-            else:
-                icon_btn.setText("📷")
-                icon_btn.setStyleSheet(
-                    "QPushButton { font-size: 20px; border: 1px dashed #3d4149; border-radius: 6px; }"
-                )
-            icon_btn.clicked.connect(lambda checked, idx=i: self._capture_icon(idx))
-
-            key_btn = QPushButton("設定")
-            key_btn.setFixedWidth(70)
-            key_btn.setStyleSheet(
-                "QPushButton { border: 1px solid #3d4149; border-radius: 4px; "
-                "color: #e0e0e0; font-size: 13px; padding: 4px; }"
-                "QPushButton:hover { border-color: #f0c040; }"
-            )
-            key_btn.clicked.connect(lambda checked, idx=i: self._start_key_listen(idx))
-
-            cd_input = QDoubleSpinBox()
-            cd_input.setRange(0, 600)
-            cd_input.setSuffix("s")
-            cd_input.setDecimals(0)
-            cd_input.setFixedWidth(80)
-
-            grid.addWidget(icon_btn, i + 1, 0)
-            grid.addWidget(key_btn, i + 1, 1)
-            grid.addWidget(cd_input, i + 1, 2)
-
-            self._skill_inputs.append({
-                "icon_btn": icon_btn,
-                "key_btn": key_btn,
-                "key_value": "",
-                "cd": cd_input,
-            })
-
-        skill_layout.addLayout(grid)
-        layout.addWidget(self._skill_section)
-
-        # Toggle visibility of skill section
-        self._chk_cooldown.toggled.connect(self._skill_section.setVisible)
-        self._skill_section.setVisible(self._chk_cooldown.isChecked())
-
-        # Remove unused QCheckBox import
-
-
-    def _capture_icon(self, slot_index: int):
-        """Let user screenshot a skill icon from the game."""
-        self._status_label.setText(f"請框選技能{slot_index+1}的圖示...")
-        self.hide()
-        QApplication.processEvents()
-
-        import threading
-
-        def _do_capture():
-            path = capture_skill_icon(slot_index)
-            # Schedule UI update back on main thread
-            QTimer.singleShot(0, lambda: self._on_icon_captured(slot_index, path))
-
-        threading.Thread(target=_do_capture, daemon=True).start()
-
-    def _on_icon_captured(self, slot_index: int, path: str | None):
-        self.show()
-        if path:
-            btn = self._skill_inputs[slot_index]["icon_btn"]
-            btn.setIcon(QIcon(path))
-            btn.setIconSize(QSize(40, 40))
-            btn.setText("")
-            btn.setStyleSheet("QPushButton { border: 1px solid #3d4149; border-radius: 6px; }")
-            self._status_label.setText(f"技能{slot_index+1}圖示已儲存")
-            if self._overlay:
-                self._overlay.refresh_icons()
-        else:
-            self._status_label.setText("已取消")
-
-    def _start_key_listen(self, slot_index: int):
-        """Put a key button into 'listening' mode — next key press sets the key."""
-        btn = self._skill_inputs[slot_index]["key_btn"]
-        btn.setText("按任意鍵...")
-        btn.setStyleSheet(
-            "QPushButton { border: 2px solid #f0c040; border-radius: 4px; "
-            "color: #f0c040; font-size: 12px; padding: 4px; background: rgba(240,192,64,30); }"
-        )
-        self._listening_slot = slot_index
-        btn.setFocus()
-
-    def keyPressEvent(self, event):
-        """Capture key press when in listening mode."""
-        if hasattr(self, '_listening_slot') and self._listening_slot is not None:
-            idx = self._listening_slot
-            self._listening_slot = None
-
-            key = event.text().lower().strip()
-            # Handle special keys
-            key_map = {
-                Qt.Key.Key_Shift: "shift",
-                Qt.Key.Key_Control: "ctrl",
-                Qt.Key.Key_Alt: "alt",
-                Qt.Key.Key_Space: "space",
-                Qt.Key.Key_Tab: "tab",
-                Qt.Key.Key_Return: "enter",
-                Qt.Key.Key_F1: "f1", Qt.Key.Key_F2: "f2", Qt.Key.Key_F3: "f3",
-                Qt.Key.Key_F4: "f4", Qt.Key.Key_F5: "f5", Qt.Key.Key_F6: "f6",
-                Qt.Key.Key_F7: "f7", Qt.Key.Key_F8: "f8", Qt.Key.Key_F9: "f9",
-                Qt.Key.Key_F10: "f10", Qt.Key.Key_F11: "f11", Qt.Key.Key_F12: "f12",
-                Qt.Key.Key_Delete: "delete", Qt.Key.Key_Insert: "insert",
-                Qt.Key.Key_Home: "home", Qt.Key.Key_End: "end",
-            }
-            if event.key() in key_map:
-                key = key_map[event.key()]
-            elif event.key() == Qt.Key.Key_Escape:
-                # Cancel
-                key = self._skill_inputs[idx]["key_value"]
-
-            if key:
-                self._skill_inputs[idx]["key_value"] = key
-                btn = self._skill_inputs[idx]["key_btn"]
-                btn.setText(key.upper())
-                btn.setStyleSheet(
-                    "QPushButton { border: 1px solid #3d4149; border-radius: 4px; "
-                    "color: #e0e0e0; font-size: 13px; padding: 4px; }"
-                    "QPushButton:hover { border-color: #f0c040; }"
-                )
-            return
-
-        super().keyPressEvent(event)
-
-    def _load_skill_config(self):
-        skills = self.settings.get("skills", [])
-        for i, skill in enumerate(skills):
-            if i >= 4:
-                break
-            key = skill.get("key", "")
-            self._skill_inputs[i]["key_value"] = key
-            self._skill_inputs[i]["key_btn"].setText(key.upper() if key else "設定")
-            self._skill_inputs[i]["cd"].setValue(skill.get("cooldown", 0))
-
-    def _save_skill_config(self):
-        skills = []
-        for inp in self._skill_inputs:
-            skills.append({
-                "key": inp["key_value"],
-                "cooldown": inp["cd"].value(),
-            })
-        self.settings.set("skills", skills)
-        self.settings.save()
-
-    def _apply_skill_config(self):
-        for i, inp in enumerate(self._skill_inputs):
-            key = inp["key_value"]
-            self.cooldown_mgr.configure_slot(
-                i,
-                name=key.upper() if key else "",
-                key=key,
-                cooldown=inp["cd"].value(),
-            )
 
     def _setup_timers(self):
         self._capture_timer = QTimer(self)
@@ -729,6 +511,10 @@ class MainWindow(QMainWindow):
         self._ui_timer.setInterval(1000)
         self._ui_timer.timeout.connect(self._refresh_overlay)
 
+        self._meso_timer = QTimer(self)
+        self._meso_timer.setInterval(1200)
+        self._meso_timer.timeout.connect(self._sample_meso)
+
         self._game_timer = QTimer(self)
         self._game_timer.setInterval(3000)
         self._game_timer.timeout.connect(self._check_game)
@@ -738,7 +524,14 @@ class MainWindow(QMainWindow):
     @pyqtSlot()
     def _check_game(self):
         game = find_game_window()
-        if game:
+        problem = ocr_status()
+        if game and problem:
+            self._game_label.setText(f"遊戲：已偵測｜⚠ {problem}")
+            self._game_label.setStyleSheet("color: #ffb347; font-size: 11px;")
+            self._game_label.setWordWrap(True)
+            if not self._is_capturing:
+                self._start_btn.setEnabled(True)
+        elif game:
             self._game_label.setText("遊戲：已偵測 MapleStory Worlds")
             self._game_label.setStyleSheet("color: #80ff80; font-size: 11px;")
             if not self._is_capturing:
@@ -748,85 +541,276 @@ class MainWindow(QMainWindow):
             self._game_label.setStyleSheet("color: #ff8080; font-size: 11px;")
             if not self._is_capturing:
                 self._start_btn.setEnabled(False)
+            else:
+                self._start_btn.setEnabled(True)
 
     @pyqtSlot()
     def _on_start(self):
         if self._is_capturing:
+            # Settings opened from the overlay: apply changes and go back to the overlay
+            self._return_to_overlay()
             return
         game = find_game_window()
         if not game:
             self._status_label.setText("找不到遊戲視窗！")
             return
 
-        # Save toggle states
-        use_exp = self._chk_exp.isChecked()
-        use_gold = self._chk_gold.isChecked()
-        use_cd = self._chk_cooldown.isChecked()
-        self.settings.set("mod_exp", use_exp)
-        self.settings.set("mod_gold", use_gold)
-        self.settings.set("mod_cooldown", use_cd)
-
-        self._save_skill_config()
-        if use_cd:
-            self._apply_skill_config()
+        use_exp, use_gold, theme = self._save_choices()
 
         self._is_capturing = True
         self.tracker.reset()
         self.tracker.start()
+        self.tracker.pause()  # wait for the overlay's ▶ 開始
 
-        if use_cd:
-            self.cooldown_mgr.start()
+        # Hide main window and drop the Dock icon first: only an accessory app's
+        # windows can appear inside another app's full-screen Space.
+        self.hide()
+        _set_accessory_mode(True)
+        self._make_overlay(theme, use_exp, use_gold)
 
+        self._start_btn.setText("返回懸浮框")
+        self._stop_btn.setEnabled(True)
+        self._status_label.setText("懸浮框已開啟，按「▶ 開始」開始計算")
+        self._ocr_ticks = 0
+        self._ui_timer.start()
+
+    def _save_choices(self) -> tuple[bool, bool, str]:
+        use_exp = self._chk_exp.isChecked()
+        use_gold = self._chk_gold.isChecked()
         theme = self._theme_combo.currentText()
+        self.settings.set("mod_exp", use_exp)
+        self.settings.set("mod_gold", use_gold)
         self.settings.set("theme", theme)
         self.settings.save()
+        return use_exp, use_gold, theme
 
+    def _make_overlay(self, theme: str, use_exp: bool, use_gold: bool, pos=None):
+        self._overlay_theme = theme
         self._overlay = FloatingOverlay(
-            self.cooldown_mgr, tracker=self.tracker, theme_name=theme,
-            show_exp=use_exp, show_gold=use_gold, show_cooldown=use_cd,
+            tracker=self.tracker, theme_name=theme,
+            show_exp=use_exp, show_gold=use_gold,
         )
         self._overlay.request_show_settings.connect(self._show_settings)
         self._overlay.request_stop.connect(self._on_stop)
-        self._overlay.show_at_top_left()
+        self._overlay.request_pause.connect(self._on_toggle_pause)
+        self._overlay.request_reset.connect(self._on_reset)
+        self._overlay.request_history.connect(self._show_history)
+        self._overlay.request_save.connect(self._on_save_now)
+        self._overlay.set_paused(self.tracker.paused, waiting=self._waiting_for_first_start())
+        if pos is None:
+            self._overlay.show_at_top_left()
+        else:
+            self._overlay.move(pos)
+            self._overlay.show()
+            self._overlay._elevate()
+        self._refresh_overlay()
 
-        # Hide main window — overlay is all you need
-        self.hide()
+    def _place_beside_overlay(self, win):
+        """Put a window next to the overlay (right side, else left, else below) so they don't overlap."""
+        if not self._overlay or not self._overlay.isVisible():
+            return
+        ov = self._overlay.frameGeometry()
+        screen = (self._overlay.screen() or QApplication.primaryScreen()).availableGeometry()
+        w, h, gap = win.width(), win.height(), 8
+        x = ov.right() + gap
+        if x + w > screen.right():
+            x = ov.left() - gap - w
+        y = ov.top()
+        if x < screen.left():  # no room on either side: go below the overlay
+            x, y = ov.left(), ov.bottom() + gap
+        x = max(screen.left(), min(x, screen.right() - w))
+        y = max(screen.top(), min(y, screen.bottom() - h))
+        win.move(x, y)
 
-        self._start_btn.setEnabled(False)
-        self._stop_btn.setEnabled(True)
-        self._status_label.setText(f"追蹤中... {datetime.now().strftime('%H:%M:%S')}")
+    def _waiting_for_first_start(self) -> bool:
+        return self.tracker.paused and self.tracker.running_seconds() < 1 and not self.tracker.snapshots
 
-        if use_exp:
-            self._capture_timer.start()
-        self._ui_timer.start()
+    def _return_to_overlay(self, hide_settings: bool = True):
+        """Apply the settings (theme, modules) to the running session and hide this window."""
+        use_exp, use_gold, theme = self._save_choices()
+        pos = None
+        if self._overlay:
+            pos = self._overlay.pos()
+            self._overlay.close()
+        self._make_overlay(theme, use_exp, use_gold, pos)
+        if not self.tracker.paused:
+            self._capture_timer.start() if use_exp else self._capture_timer.stop()
+            self._meso_timer.start() if use_gold else self._meso_timer.stop()
+        if hide_settings:
+            self.hide()
 
     @pyqtSlot()
     def _show_settings(self):
-        """Show the main settings window (called from overlay gear button)."""
+        """Overlay ⚙ button: toggle the settings window."""
+        if self.isVisible():
+            self.hide()
+            return
+        self._place_beside_overlay(self)
         self.show()
         self.raise_()
+        self.activateWindow()
+
+    @pyqtSlot()
+    def _on_toggle_pause(self):
+        if not self._is_capturing:
+            return
+        if self.tracker.paused:
+            self.tracker.resume()
+            if self._chk_gold.isChecked():
+                self._meso_timer.start()
+            if self._chk_exp.isChecked():
+                self._capture_timer.start()
+                self._do_ocr_tick()  # take the new baseline right away
+            self._status_label.setText("追蹤中...")
+        else:
+            self.tracker.pause()
+            self._capture_timer.stop()
+            self._meso_timer.stop()
+            self._status_label.setText("已暫停")
+        if self._overlay:
+            self._overlay.set_paused(self.tracker.paused)
+
+    @pyqtSlot()
+    def _on_reset(self):
+        """Save the current numbers as a record, clear everything and wait for ▶ 開始."""
+        if not self._is_capturing:
+            return
+        self._save_session()
+        self.tracker.reset(keep_context=True)
+        self._ocr_ticks = 0
+        self.tracker.start()
+        self.tracker.pause()
+        self._capture_timer.stop()
+        self._meso_timer.stop()
+        self._status_label.setText("已重置，按「▶ 開始」重新計算")
+        if self._overlay:
+            self._overlay.set_paused(True, waiting=True)
+            self._overlay.reset_gold_display()
+            self._refresh_overlay()
+
+    @pyqtSlot()
+    def _on_save_now(self):
+        """寫紀錄: write the numbers so far into the history and keep going (running or
+        paused, nothing is reset). Writing again (or 停止/重置 later) updates the same
+        row rather than adding another."""
+        if not self._is_capturing or not self._overlay:
+            return
+        rec = self.tracker.session_summary()
+        if rec["exp_gained"] <= 0 and rec["gold_earned"] <= 0:
+            self._overlay.flash_notice("還沒有數據可以寫入")
+            return
+        history.upsert(rec)
+        self._overlay.flash_notice(f"已寫入歷史紀錄（{datetime.now().strftime('%H:%M')}），數據照常累計")
+        if self._history_win and self._history_win.isVisible():
+            self._history_win.reload()
+
+    def _apply_live_settings(self, *_):
+        """Settings changed while tracking: apply them to the overlay right away."""
+        use_exp, use_gold, theme = self._save_choices()
+        if not self._is_capturing or not self._overlay:
+            return
+        if theme != self._overlay_theme:
+            self._return_to_overlay(hide_settings=False)
+            return
+        self._overlay.set_sections(use_exp, use_gold)
+        if not self.tracker.paused:
+            self._capture_timer.start() if use_exp else self._capture_timer.stop()
+            self._meso_timer.start() if use_gold else self._meso_timer.stop()
+
+    def _split_on_map_change(self, new_map: str):
+        """Moved to another map: close this record and start a fresh one for the new map."""
+        self._save_session()
+        self.tracker.reset(keep_context=True)
+        self.tracker.current_map = new_map
+        self.tracker.start()
+        self._status_label.setText(f"換到 {new_map}，開始新的紀錄")
+        if self._overlay:
+            self._refresh_overlay()
 
     @pyqtSlot()
     def _on_stop(self):
+        if self._is_capturing:
+            self._save_session()
+        self._meso_timer.stop()
         self._capture_timer.stop()
         self._ui_timer.stop()
         self._is_capturing = False
-        self.cooldown_mgr.stop()
 
         if self._overlay:
             self._overlay.close()
             self._overlay = None
 
+        self._start_btn.setText("開始追蹤")
         self._start_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
         self._status_label.setText("已停止")
+        _set_accessory_mode(False)
         self.show()  # bring back main window
 
     @pyqtSlot()
+    def _sample_meso(self):
+        """Read the pickup-message column in a worker thread (OCR takes ~0.2s)."""
+        if self._meso_busy or self.tracker.paused:
+            return
+        self._meso_busy = True
+
+        def work():
+            amounts = None
+            try:
+                game = find_game_window()
+                if game:
+                    amounts = read_meso_pickups(game)
+            except Exception as e:  # never let the worker die silently
+                logging.getLogger(__name__).error("Meso sampling failed: %s", e)
+            self._meso_sampled.emit(amounts)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @pyqtSlot(object)
+    def _on_meso_sampled(self, amounts):
+        self._meso_busy = False
+        if amounts is not None and self._is_capturing:
+            self.tracker.add_meso_sample(amounts)
+
+    def _save_session(self):
+        """Append the current session to the history log if it has anything worth keeping."""
+        try:
+            rec = self.tracker.session_summary()
+        except Exception:
+            return
+        if rec["duration_s"] >= 60 and (rec["exp_gained"] > 0 or rec["gold_earned"] > 0):
+            history.upsert(rec)
+
+    @pyqtSlot()
+    def _show_history(self):
+        """Toggle the records window."""
+        if self._history_win is not None and self._history_win.isVisible():
+            self._history_win.close()
+            return
+        if self._history_win is None:
+            self._history_win = HistoryWindow()
+        self._history_win.reload()
+        self._place_beside_overlay(self._history_win)
+        self._history_win.show()
+        self._history_win.raise_()
+        self._history_win.activateWindow()
+
+    @pyqtSlot()
     def _do_ocr_tick(self):
-        result, game_info = do_capture_and_ocr()
+        read_map = self._ocr_ticks % 2 == 0  # minimap + job every ~10s
+        self._ocr_ticks += 1
+        result, game_info = do_capture_and_ocr(read_map=read_map)
+        if game_info is not None and read_map and game_info.get("on_screen", True):
+            self.tracker.note_job(game_info.get("job"))
+            new_map = self.tracker.note_map(game_info.get("map"))
+            if new_map:
+                self._split_on_map_change(new_map)
+                return  # next tick takes the baseline on the new map
         if game_info is None:
             self._status_label.setText("遊戲視窗消失了...")
+            return
+        if not game_info.get("on_screen", True):
+            self._status_label.setText("遊戲不在目前畫面，暫停讀取...")
             return
         if result and result.exp_current is not None:
             self.tracker.add_reading(result)
@@ -855,14 +839,19 @@ class MainWindow(QMainWindow):
         self._drag_pos = None
 
     def closeEvent(self, event):
+        if self._is_capturing:
+            self._save_session()
+            self._is_capturing = False
+        self._meso_timer.stop()
         pos = self.pos()
         self.settings.set("window_pos", {"x": pos.x(), "y": pos.y()})
-        self._save_skill_config()
         self.settings.save()
         self._capture_timer.stop()
         self._ui_timer.stop()
         self._game_timer.stop()
-        self.cooldown_mgr.stop()
         if self._overlay:
             self._overlay.close()
+        if self._history_win:
+            self._history_win.close()
         event.accept()
+        QApplication.quit()

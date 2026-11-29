@@ -4,7 +4,7 @@ DARK_THEME = """
 QWidget {
     background-color: #1a1d23;
     color: #e0e0e0;
-    font-family: "Helvetica Neue", "Helvetica", "Arial";
+    font-family: "Helvetica Neue", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI", "Arial";
     font-size: 13px;
 }
 

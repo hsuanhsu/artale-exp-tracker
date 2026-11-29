@@ -1,0 +1,68 @@
+name: Windows build
+
+# Builds the Windows app on a GitHub-hosted Windows machine, checks that its text
+# recognition works, and uploads a zip. Pushing a tag like v1.3.0 also publishes
+# the zip as a GitHub Release, which is the easiest link to send to friends.
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt pyinstaller
+
+      - name: Install Traditional Chinese OCR (for the self-test)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Get-WindowsCapability -Online -Name "Language.OCR*zh-TW*" | Add-WindowsCapability -Online
+          Get-WindowsCapability -Online -Name "Language.OCR*" | Where-Object State -eq Installed | Select-Object Name
+
+      - name: Self-test from source
+        run: python main.py --selftest --require-chinese
+
+      - name: Build app
+        run: pyinstaller --noconfirm artale_tracker_win.spec
+
+      - name: Self-test the packaged app
+        shell: pwsh
+        run: |
+          $exe = "dist/Artale EXP Tracker/Artale EXP Tracker.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest","--require-chinese","--out","selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "packaged self-test failed ($($p.ExitCode))" }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          Copy-Item README.md "dist/Artale EXP Tracker/README.md"
+          Compress-Archive -Path "dist/Artale EXP Tracker" -DestinationPath "Artale-EXP-Tracker-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Artale-EXP-Tracker-Windows
+          path: Artale-EXP-Tracker-Windows.zip
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Artale-EXP-Tracker-Windows.zip
+          generate_release_notes: true

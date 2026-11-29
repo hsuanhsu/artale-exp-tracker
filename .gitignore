@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# macOS / misc
+.DS_Store
+*.bak
+*.tmp

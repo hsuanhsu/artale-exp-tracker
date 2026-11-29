@@ -17,7 +17,7 @@ a = Analysis(
         'PyQt6.QtWidgets',
         'PIL',
         'PIL.Image',
-        'numpy',
+        
         # macOS frameworks via pyobjc
         'objc',
         'Quartz',
@@ -52,7 +52,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,  # no terminal window
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -66,7 +66,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='Artale EXP Tracker',
 )
@@ -74,14 +74,14 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='Artale EXP Tracker.app',
-    icon=None,  # TODO: add app icon later
+    icon='assets/AppIcon.icns',
     bundle_identifier='com.artale.exptracker',
     info_plist={
-        'CFBundleShortVersionString': '1.2.0',
+        'CFBundleShortVersionString': '1.3.0',
         'CFBundleName': 'Artale EXP Tracker',
         'CFBundleIdentifier': 'com.artale.exptracker',
+        'LSUIElement': True,
         'NSAppleEventsUsageDescription': 'Required for screen capture',
         'NSScreenCaptureUsageDescription': 'Need to capture game screen to read EXP/HP/MP values',
-        'NSAccessibilityUsageDescription': 'Need to listen for skill hotkeys for cooldown tracking',
     },
 )

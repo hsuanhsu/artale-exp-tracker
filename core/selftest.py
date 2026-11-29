@@ -1,0 +1,69 @@
+"""`--selftest`: draw sample game text, run it through this platform's OCR and the
+parsers, and report. Used by the Windows build on GitHub Actions to prove the
+packaged app can actually read the game's text."""
+
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from core import ocr
+
+_FONTS = [
+    r"C:\Windows\Fonts\msjh.ttc", r"C:\Windows\Fonts\msjhbd.ttc", r"C:\Windows\Fonts\mingliu.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/PingFang.ttc",
+]
+
+
+def _font(size: int):
+    for f in _FONTS:
+        if Path(f).exists():
+            return ImageFont.truetype(f, size)
+    return ImageFont.load_default()
+
+
+def run(require_chinese: bool = False) -> int:
+    W, H = 1920, 1080
+    game = {"x": 0, "y": 0, "w": W, "h": H, "on_screen": True}
+    im = Image.new("RGB", (W, H), (110, 85, 60))
+    d = ImageDraw.Draw(im)
+    f = _font(30)
+    # pickup messages on the right
+    for i, s in enumerate(["已獲得經驗值 (+130)", "已獲得楓幣 (+107)", "已獲得楓幣 (+93)"]):
+        d.text((1450, 620 + i * 46), s, font=f, fill="white")
+    # status bar
+    bx, by, bw, bh = ocr.status_bar_roi(game)
+    top = int(by * H)
+    d.rectangle([0, top, W, H], fill=(20, 20, 30))
+    d.text((30, top + 25), "LV. 36", font=f, fill="white")
+    d.text((220, top + 20), "刺客", font=f, fill="white")
+    d.text((800, top + 40), "EXP 17204[8.83%]", font=f, fill="white")
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        path = tmp.name
+    im.save(path)
+    ok = True
+    try:
+        status = ocr.parse_vision_results([s for s, _ in ocr.vision_lines(path, roi=ocr.status_bar_roi(game))])
+        exp_ok = status.exp_current == 17204 and status.exp_percent == 8.83
+        print(f"[{'OK' if exp_ok else 'FAIL'}] status bar: level={status.level} exp={status.exp_current} pct={status.exp_percent}")
+        ok &= exp_ok
+
+        meso = ocr.parse_meso_lines(ocr.vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bh), chinese=True))
+        job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True))
+        zh_ok = meso == [107, 93] and job == "刺客"
+        print(f"[{'OK' if zh_ok else ('FAIL' if require_chinese else 'WARN')}] chinese: meso={meso} job={job}")
+        if require_chinese:
+            ok &= zh_ok
+        problem = ocr.ocr_status()
+        if problem:
+            print(f"[WARN] {problem}")
+    finally:
+        Path(path).unlink(missing_ok=True)
+    print("SELFTEST", "PASSED" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(run("--require-chinese" in sys.argv))

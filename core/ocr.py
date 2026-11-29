@@ -1,24 +1,20 @@
 import logging
 import re
-import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
-
-from core.exp_table import guess_level_from_exp
 from pathlib import Path
 
 from PIL import Image
 
-logger = logging.getLogger(__name__)
+from core.exp_table import guess_level_from_exp
 
-try:
-    import Quartz
-    from Foundation import NSURL
-    import Vision
-    HAS_VISION = True
-except ImportError:
-    HAS_VISION = False
-    logger.warning("macOS Vision framework not available")
+if sys.platform == "win32":
+    from core import backend_win as backend
+else:
+    from core import backend_mac as backend
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -33,129 +29,235 @@ class OCRResult:
     mp_current: int | None = None
     mp_max: int | None = None
     raw_text: str = ""
+    level_guessed: bool = False
 
 
 def find_game_window() -> dict | None:
-    """Find the MapleStory Worlds window bounds."""
-    if not HAS_VISION:
-        return None
-
-    windows = Quartz.CGWindowListCopyWindowInfo(
-        Quartz.kCGWindowListOptionOnScreenOnly,
-        Quartz.kCGNullWindowID
-    )
-
-    for w in windows:
-        owner = w.get("kCGWindowOwnerName", "")
-        title = w.get("kCGWindowName", "")
-        bounds = w.get("kCGWindowBounds", {})
-
-        if "MapleStory" in owner or "MapleStory" in title:
-            return {
-                "x": int(bounds.get("X", 0)),
-                "y": int(bounds.get("Y", 0)),
-                "w": int(bounds.get("Width", 0)),
-                "h": int(bounds.get("Height", 0)),
-            }
-    return None
+    """The MapleStory Worlds window: x, y, w, h, on_screen, id."""
+    return backend.find_game_window()
 
 
-def capture_screen_region(region: dict) -> Image.Image | None:
-    """Capture a screen region using macOS screencapture -R."""
-    if not region:
-        return None
-
-    x, y, w, h = region["x"], region["y"], region["w"], region["h"]
-
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-
-    try:
-        result = subprocess.run(
-            ["screencapture", "-R", f"{x},{y},{w},{h}", "-x", "-t", "png", tmp_path],
-            capture_output=True,
-            timeout=5,
-        )
-        if result.returncode == 0 and Path(tmp_path).exists():
-            img = Image.open(tmp_path)
-            img.load()
-            return img
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        logger.error("Screen capture failed: %s", e)
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)
-
-    return None
+def capture_game_window(game: dict) -> str | None:
+    """Screenshot just the game window. Returns a temp PNG path (caller deletes)."""
+    return backend.capture_window(game)
 
 
 def capture_game_statusbar() -> tuple[str | None, dict | None]:
-    """Auto-detect game window and capture the bottom status bar.
+    """Auto-detect the game window and capture it.
 
     Returns: (image_path, game_window_info) — path is a temp PNG file.
     """
     game = find_game_window()
     if game is None:
         return None, None
-
-    bar_height = 100  # bottom 100px captures the full status bar
-    x = game["x"]
-    y = game["y"] + game["h"] - bar_height
-    w = game["w"]
-    h = bar_height
-
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-
-    try:
-        result = subprocess.run(
-            ["screencapture", "-R", f"{x},{y},{w},{h}", "-x", "-t", "png", tmp_path],
-            capture_output=True,
-            timeout=5,
-        )
-        if result.returncode == 0 and Path(tmp_path).exists():
-            return tmp_path, game
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        logger.error("Screen capture failed: %s", e)
-
-    Path(tmp_path).unlink(missing_ok=True)
-    return None, None
+    if not game.get("on_screen", True):
+        return None, game
+    path = capture_game_window(game)
+    return (path, game) if path else (None, None)
 
 
-def vision_ocr(image_path: str) -> list[str]:
-    """Run macOS Vision OCR on an image file.
+def vision_lines(image_path: str, roi: tuple[float, float, float, float] | None = None,
+                 chinese: bool = False, with_boxes: bool = False) -> list:
+    """OCR an image (optionally a region of it) and return (text, y_from_top) per line.
 
-    Returns a list of recognized text strings, sorted by confidence.
+    roi is (x, y, w, h) normalised, measured from the TOP-left of the image.
+    y_from_top is normalised to the whole image, so lines can be ordered top to bottom.
+    With with_boxes, each line also carries (x0, y0, x1, y1) normalised to the whole image.
     """
-    if not HAS_VISION:
-        return []
+    rx, ry, rw, rh = roi or (0.0, 0.0, 1.0, 1.0)
+    crop_path = None
+    if roi:
+        # Crop ourselves (more reliable than an OCR engine's region-of-interest option)
+        with Image.open(image_path) as im:
+            W, H = im.size
+            box = (int(rx * W), int(ry * H), int((rx + rw) * W), int((ry + rh) * H))
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                crop_path = tmp.name
+            im.crop(box).save(crop_path)
+        image_path = crop_path
+    try:
+        raw = backend.ocr(image_path, chinese)
+    finally:
+        if crop_path:
+            Path(crop_path).unlink(missing_ok=True)
 
-    url = NSURL.fileURLWithPath_(image_path)
-    source = Quartz.CGImageSourceCreateWithURL(url, None)
-    if source is None:
-        return []
+    lines = []
+    for text, (x0, y0, x1, y1) in raw:
+        y_mid = ry + (y0 + y1) / 2 * rh
+        if with_boxes:
+            box = (rx + x0 * rw, ry + y0 * rh, rx + x1 * rw, ry + y1 * rh)
+            lines.append((text, y_mid, box))
+        else:
+            lines.append((text, y_mid))
+    lines.sort(key=lambda it: it[1])
+    return lines
 
-    cg_image = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None)
-    if cg_image is None:
-        return []
 
-    request = Vision.VNRecognizeTextRequest.alloc().init()
-    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-    request.setUsesLanguageCorrection_(False)
+def status_bar_roi(game: dict) -> tuple[float, float, float, float]:
+    frac = min(1.0, backend.STATUS_BAR_FRAC)
+    return (0.0, 1.0 - frac, 1.0, frac)
 
-    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
-    success, error = handler.performRequests_error_([request], None)
 
-    if not success:
-        logger.error("Vision OCR failed: %s", error)
-        return []
+def ocr_status() -> str | None:
+    """A problem with text recognition that the user should know about, or None."""
+    return backend.ocr_status()
 
-    texts = []
-    for obs in request.results():
-        candidate = obs.topCandidates_(1)
-        if candidate:
-            texts.append(candidate[0].string())
 
-    return texts
+_MESO_RE = re.compile(r"[楓枫][幣币弊帶幤敝]?.{0,4}?\+\s*([\d,]{1,9})")
+_MAP_SKIP = ("小地圖", "小地图", "WORLD", "世界")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def parse_meso_lines(lines: list[tuple[str, float]]) -> list[int]:
+    """Meso pickup amounts from '已獲得楓幣 (+107)' lines, ordered top (oldest) to bottom (newest)."""
+    out = []
+    for text, _y in lines:
+        clean = text.replace(" ", "").replace("（", "(").replace("）", ")")
+        m = _MESO_RE.search(clean)
+        if m:
+            try:
+                amount = int(m.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if 0 < amount <= 5_000_000:
+                out.append(amount)
+    return out
+
+
+def read_meso_pickups(game: dict) -> list[int] | None:
+    """Capture the game and read meso pickup messages from the right side of the screen."""
+    if not game.get("on_screen", True):
+        return None
+    path = capture_game_window(game)
+    if not path:
+        return None
+    try:
+        bar = status_bar_roi(game)[3]
+        lines = vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bar), chinese=True)
+        return parse_meso_lines(lines)
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+# Job names (Traditional Chinese), longest first so e.g. 暗影神偷 wins over 神偷
+JOBS = sorted([
+    "初心者",
+    "劍士", "狂戰士", "十字軍", "英雄", "見習騎士", "騎士", "聖騎士", "槍騎兵", "龍騎士", "黑騎士",
+    "法師", "火毒巫師", "火毒魔導士", "冰雷巫師", "冰雷魔導士", "大魔導士", "僧侶", "祭司", "主教",
+    "弓箭手", "獵人", "遊俠", "箭神", "弩弓手", "狙擊手", "神射手",
+    "盜賊", "刺客", "暗殺者", "夜使者", "俠盜", "神偷", "暗影神偷",
+    "海盜", "打手", "格鬥家", "拳霸", "槍手", "神槍手", "槍神",
+], key=len, reverse=True)
+_SIMPLIFIED = str.maketrans({"剑": "劍", "战": "戰", "骑": "騎", "师": "師", "导": "導", "侣": "侶",
+                             "猎": "獵", "游": "遊", "弩": "弩", "击": "擊", "贼": "賊", "杀": "殺",
+                             "侠": "俠", "盗": "盜", "斗": "鬥", "枪": "槍", "军": "軍", "圣": "聖",
+                             "龙": "龍", "黑": "黑", "毒": "毒", "雷": "雷", "见": "見", "习": "習"})
+
+
+def parse_job(lines: list[tuple[str, float]]) -> str | None:
+    """Find the job name (e.g. 刺客) next to the level box in the status bar."""
+    for text, _y in lines:
+        clean = text.replace(" ", "").translate(_SIMPLIFIED)
+        for job in JOBS:
+            if job in clean:
+                return job
+    return None
+
+
+def _ocr_text_variants(img: "Image.Image") -> list[str]:
+    """OCR one text line in the game's white-with-dark-outline font several ways.
+
+    Keeps only the bright text fill (drops outline and panel), then tries a few
+    scales / stroke widths; each variant gets a slightly different (often wrong)
+    character, so the caller votes per character.
+    """
+    from PIL import ImageFilter, ImageOps
+    g = img.convert("L")
+    out = []
+    for th in (240, 245):
+        for s in (2, 3, 4):
+            for thick in (0, 3):
+                b = g.point(lambda v, th=th: 0 if v > th else 255)
+                if thick:
+                    b = b.filter(ImageFilter.MinFilter(thick))
+                b = b.resize((b.width * s, b.height * s), Image.NEAREST)
+                b = b.filter(ImageFilter.GaussianBlur(s * 0.6))
+                b = ImageOps.expand(b, border=40, fill=255)
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                    path = tmp.name
+                try:
+                    b.save(path)
+                    text = "".join(s_ for s_, _ in vision_lines(path, chinese=True))
+                finally:
+                    Path(path).unlink(missing_ok=True)
+                if text:
+                    out.append(text)
+    return out
+
+
+def _normalise_name(text: str) -> str:
+    text = text.replace("＜", "<").replace("＞", ">").replace("〈", "<").replace("〉", ">")
+    return re.sub(r"[^\u4e00-\u9fff0-9A-Za-z<>]", "", text)
+
+
+def vote_text(candidates: list[str]) -> str | None:
+    """Per-character majority vote over OCR candidates of the most common length."""
+    from collections import Counter
+    cands = [c for c in (_normalise_name(x) for x in candidates) if c]
+    if not cands:
+        return None
+    length = Counter(len(c) for c in cands).most_common(1)[0][0]
+    same = [c for c in cands if len(c) == length]
+    return "".join(Counter(c[i] for c in same).most_common(1)[0][0] for i in range(length))
+
+
+_map_cache: dict[str, str] = {}
+
+
+def read_map_name(image_path: str, roi=(0.0, 0.0, 0.35, 0.25)) -> str | None:
+    """Read the map name from the minimap header.
+
+    The header shows the region (e.g. 玩具城) and, under it, the actual map
+    (e.g. 雲彩露臺<3>). We want the second line. Its stylised font OCRs badly, so the
+    line is cropped and read with a multi-variant vote. Results are cached by the raw
+    OCR text so the expensive path only runs when the map changes.
+    """
+    lines = vision_lines(image_path, roi=roi, chinese=True, with_boxes=True)
+    lines = [ln for ln in lines if not any(s in ln[0] for s in _MAP_SKIP)]
+    region_idx = next((i for i, ln in enumerate(lines) if len(_CJK_RE.findall(ln[0])) >= 2), None)
+    if region_idx is None:
+        return None
+    region = lines[region_idx]
+    rx0, ry0, rx1, ry1 = region[2]
+
+    with Image.open(image_path) as im:
+        W, H = im.size
+        h = (ry1 - ry0) * H  # region line height in pixels
+        # The map line sits right under the region line, left-aligned with it
+        box = (max(0, int(rx0 * W - 0.4 * h)), int(ry1 * H + 0.4 * h),
+               min(W, int(rx0 * W + 12 * h)), min(H, int(ry1 * H + 2.4 * h)))
+        crop = im.crop(box).convert("RGB")
+
+    # Cache by what the line looks like, so re-reads on the same map are free
+    key = region[0] + "|" + crop.convert("L").resize((96, 16)).point(lambda v: 255 if v > 240 else 0).tobytes().hex()
+    if key in _map_cache:
+        return _map_cache[key]
+    voted = vote_text(_ocr_text_variants(crop))
+    name = voted if voted and len(_CJK_RE.findall(voted)) >= 2 else region[0].strip()
+    if len(_map_cache) > 200:
+        _map_cache.clear()
+    _map_cache[key] = name
+    return name
+
+
+def parse_map_name(lines: list[tuple[str, float]]) -> str | None:
+    for text, _y in lines:
+        name = text.strip()
+        if any(s in name for s in _MAP_SKIP):
+            continue
+        if len(_CJK_RE.findall(name)) >= 2:
+            return name
+    return None
 
 
 def parse_vision_results(texts: list[str]) -> OCRResult:
@@ -183,7 +285,12 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
         result.level = int(lv_match.group(1))
 
     # --- EXP Format A: "EXP 159463281|74.53%" or "EXP.159463281[74.53%]" ---
+    # With the "EXP"/"XP" label any length is fine (right after a level-up it's only a
+    # few digits); the looser label-less form keeps its 5-digit minimum.
     exp_a = re.search(
+        r'(?:EXP|XP)\.?\s*(\d{1,12})\s*[\[|\(|]?\s*(\d{1,3})[.,](\d{1,2})\s*%',
+        clean
+    ) or re.search(
         r'E?X?P\.?\s*(\d{5,12})\s*[\[|\(|]?\s*(\d{1,3})[.,](\d{1,2})\s*%',
         clean
     )
@@ -238,25 +345,27 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
     # --- Guess level from EXP table if OCR didn't read it ---
     if result.level is None and result.exp_current and result.exp_percent:
         result.level = guess_level_from_exp(result.exp_current, result.exp_percent)
+        result.level_guessed = result.level is not None
 
     return result
 
 
-def do_capture_and_ocr() -> tuple[OCRResult | None, dict | None]:
-    """Full pipeline: auto-detect game → capture status bar → Vision OCR → parse."""
+def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict | None]:
+    """Full pipeline: auto-detect game → capture → Vision OCR of the status bar → parse.
+
+    With read_map=True the minimap title (top-left) is read too and stored in game_info["map"].
+    """
     img_path, game_info = capture_game_statusbar()
     if img_path is None:
         return None, game_info
 
     try:
-        # Save debug copy
-        debug_dir = Path.home() / ".artale-tracker"
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        import shutil
-        shutil.copy2(img_path, str(debug_dir / "debug_statusbar.png"))
+        if read_map:
+            game_info["map"] = read_map_name(img_path)
+            bx, by, bw, bh = status_bar_roi(game_info)
+            game_info["job"] = parse_job(vision_lines(img_path, roi=(0.0, by, 0.45, bh), chinese=True))
 
-        # Run Vision OCR
-        texts = vision_ocr(img_path)
+        texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info))]
 
         if not texts:
             logger.warning("Vision OCR returned no results")
@@ -277,62 +386,3 @@ def do_capture_and_ocr() -> tuple[OCRResult | None, dict | None]:
 
     finally:
         Path(img_path).unlink(missing_ok=True)
-
-
-def capture_gold() -> int | None:
-    """Capture the full game window and OCR for gold amount.
-
-    Looks for a number near '金幣' text in the inventory panel.
-    User must have the inventory open.
-    Returns the gold amount or None.
-    """
-    game = find_game_window()
-    if game is None:
-        return None
-
-    # Capture the full game window via screencapture
-    x, y, w, h = game["x"], game["y"], game["w"], game["h"]
-
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-
-    try:
-        result = subprocess.run(
-            ["screencapture", "-R", f"{x},{y},{w},{h}", "-x", "-t", "png", tmp_path],
-            capture_output=True, timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-
-        texts = vision_ocr(tmp_path)
-        if not texts:
-            return None
-
-        full = " ".join(texts)
-        logger.info("Gold OCR: %s", full[:120])
-
-        # Strategy 1: find "金幣" text and get the number near it
-        for i, t in enumerate(texts):
-            if "金幣" in t or "金币" in t:
-                num_match = re.search(r'([\d,]+)', t)
-                if num_match and len(num_match.group(1)) > 3:
-                    return int(num_match.group(1).replace(",", ""))
-                if i > 0:
-                    num_match = re.search(r'([\d,]+)', texts[i - 1])
-                    if num_match:
-                        return int(num_match.group(1).replace(",", ""))
-
-        # Strategy 2: find numbers WITH commas (gold format: 267,493,263)
-        # This distinguishes gold from EXP (which has no commas)
-        for t in texts:
-            comma_match = re.search(r'(\d{1,3}(?:,\d{3}){2,})', t)
-            if comma_match:
-                val = int(comma_match.group(1).replace(",", ""))
-                if val > 100_000:  # reasonable gold amount
-                    logger.info("Gold found (comma format): %s -> %d", comma_match.group(1), val)
-                    return val
-
-        return None
-
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)

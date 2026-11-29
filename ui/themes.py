@@ -41,7 +41,7 @@ def get_overlay_stylesheet(theme_name: str) -> str:
         QWidget {{
             background-color: {t['bg']};
             color: #e0e0e0;
-            font-family: "Helvetica Neue", "Helvetica";
+            font-family: "Helvetica Neue", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI";
             font-size: 14px;
             border-radius: 10px;
         }}
