@@ -9,6 +9,8 @@ on:
   push:
     branches: [master, main]
     tags: ["v*"]
+    # README / screenshot edits don't need a rebuild (tags always build)
+    paths-ignore: ["README.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
