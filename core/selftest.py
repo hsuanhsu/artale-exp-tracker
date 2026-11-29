@@ -24,6 +24,10 @@ def _font(size: int):
 
 
 def run(require_chinese: bool = False) -> int:
+    try:  # Windows consoles default to an English codepage
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     W, H = 1920, 1080
     game = {"x": 0, "y": 0, "w": W, "h": H, "on_screen": True}
     im = Image.new("RGB", (W, H), (110, 85, 60))
@@ -45,12 +49,16 @@ def run(require_chinese: bool = False) -> int:
     im.save(path)
     ok = True
     try:
-        status = ocr.parse_vision_results([s for s, _ in ocr.vision_lines(path, roi=ocr.status_bar_roi(game))])
+        bar_lines = [s for s, _ in ocr.vision_lines(path, roi=ocr.status_bar_roi(game))]
+        print("  raw status bar:", bar_lines)
+        status = ocr.parse_vision_results(bar_lines)
         exp_ok = status.exp_current == 17204 and status.exp_percent == 8.83
         print(f"[{'OK' if exp_ok else 'FAIL'}] status bar: level={status.level} exp={status.exp_current} pct={status.exp_percent}")
         ok &= exp_ok
 
-        meso = ocr.parse_meso_lines(ocr.vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bh), chinese=True))
+        meso_lines = ocr.vision_lines(path, roi=(0.45, 0.2, 0.55, 0.8 - bh), chinese=True)
+        print("  raw messages:", [s for s, _ in meso_lines])
+        meso = ocr.parse_meso_lines(meso_lines)
         job = ocr.parse_job(ocr.vision_lines(path, roi=(0.0, by, 0.45, bh), chinese=True))
         zh_ok = meso == [107, 93] and job == "刺客"
         print(f"[{'OK' if zh_ok else ('FAIL' if require_chinese else 'WARN')}] chinese: meso={meso} job={job}")

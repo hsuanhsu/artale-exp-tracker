@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from core.exp_table import guess_level_from_exp
+from core.exp_table import EXP_TO_NEXT, guess_level_from_exp
 
 if sys.platform == "win32":
     from core import backend_win as backend
@@ -288,15 +288,19 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
     # With the "EXP"/"XP" label any length is fine (right after a level-up it's only a
     # few digits); the looser label-less form keeps its 5-digit minimum.
     exp_a = re.search(
-        r'(?:EXP|XP)\.?\s*(\d{1,12})\s*[\[|\(|]?\s*(\d{1,3})[.,](\d{1,2})\s*%',
+        r'(?:EXP|XP)\.?\s*(\d{1,12})\s*([\[|\(|lI]?)\s*(\d{1,3})[.,](\d{1,2})\s*%',
         clean
     ) or re.search(
-        r'E?X?P\.?\s*(\d{5,12})\s*[\[|\(|]?\s*(\d{1,3})[.,](\d{1,2})\s*%',
+        r'E?X?P\.?\s*(\d{5,12})\s*([\[|\(|lI]?)\s*(\d{1,3})[.,](\d{1,2})\s*%',
         clean
     )
     if exp_a:
-        result.exp_current = int(exp_a.group(1))
-        result.exp_percent = float(f"{exp_a.group(2)}.{exp_a.group(3)}")
+        digits, bracket = exp_a.group(1), exp_a.group(2)
+        result.exp_current = int(digits)
+        # The game shows "EXP 17204[8.83%]". When the "[" is missing from the OCR text
+        # it was usually read as a "1" glued onto the number (17204 -> 172041).
+        bracket_as_one = not bracket and len(digits) >= 2 and digits.endswith("1")
+        result.exp_percent = float(f"{exp_a.group(3)}.{exp_a.group(4)}")
 
     # --- EXP Format B: "36.94%(1044230/2827108)" ---
     if result.exp_current is None:
@@ -341,6 +345,23 @@ def parse_vision_results(texts: list[str]) -> OCRResult:
     if hp_match:
         result.hp_current = int(hp_match.group(1))
         result.hp_max = int(hp_match.group(2))
+
+    # --- "[" read as "1": with no level to check against, trust the missing bracket ---
+    if exp_a and bracket_as_one and result.level is None:
+        result.exp_current //= 10
+        if 0 < result.exp_percent < 100:
+            result.exp_total = int(result.exp_current / (result.exp_percent / 100.0))
+            result.exp_remaining = result.exp_total - result.exp_current
+
+    # --- A level that was read must agree with EXP and %: if dropping the last digit
+    #     makes it agree, that digit was a misread "[" ---
+    if result.level and result.exp_current and result.exp_percent:
+        need = EXP_TO_NEXT.get(result.level)
+        if need and abs(result.exp_current / need * 100 - result.exp_percent) > 0.6:
+            cut = result.exp_current // 10
+            if abs(cut / need * 100 - result.exp_percent) <= 0.6:
+                result.exp_current = cut
+                result.exp_total, result.exp_remaining = need, need - cut
 
     # --- Guess level from EXP table if OCR didn't read it ---
     if result.level is None and result.exp_current and result.exp_percent:
