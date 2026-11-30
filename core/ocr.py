@@ -144,28 +144,52 @@ def _merge_rows(lines: list) -> list[tuple[str, float]]:
     return [("".join(t for _, t in sorted(parts)), y) for y, parts in rows]
 
 
+_AMOUNT_BEFORE_PAREN = re.compile(r"(\d[\d,]{0,8})\s*[\)）]")
+
+
+def parse_meso_row(text: str) -> tuple[str, int | None]:
+    """Classify one pickup-message row and read its amount.
+
+    Returns (kind, amount) with kind "skip" (an EXP or item line), "meso" (looks like a
+    meso pickup) or "other". OCR of this faded text is rough: 楓幣 may be missing or
+    garbled, "(" and "+" may be dropped ("已彳 438 )"), so the rules are loose, while
+    EXP/item lines are recognised by their own words and always skipped.
+    """
+    clean = text.replace(" ", "")
+    if any(k in clean for k in _NOT_MESO):
+        return "skip", None
+    has_meso_char = any(c in clean for c in _MESO_CHARS)
+    says_got = any(c in clean for c in "已獲得")
+    if not (has_meso_char or says_got):
+        return "other", None
+    amount = None
+    m = _MESO_AMOUNT.search(clean)
+    if m and (has_meso_char or m.group(1) in ("+", "＋")):
+        amount = m.group(2)
+    elif not m and "(" not in clean and "（" not in clean:
+        # "( +" lost entirely, ")" kept ("已彳 438 )"). If there IS a "(" but no clean
+        # amount after it, the digits are garbled ("( + 一 4 8 )"): leave it unread so
+        # another image treatment can supply it.
+        m2 = _AMOUNT_BEFORE_PAREN.search(clean)
+        if m2:
+            amount = m2.group(1)
+    if amount is not None:
+        try:
+            value = int(amount.replace(",", ""))
+        except ValueError:
+            value = 0
+        if 0 < value <= 5_000_000:
+            return "meso", value
+    return "meso", None
+
+
 def parse_meso_lines(lines: list) -> list[int]:
     """Meso pickup amounts from '已獲得楓幣 (+107)' lines, ordered top (oldest) to bottom (newest).
     `lines` may carry boxes (vision_lines with_boxes=True) so split rows can be joined."""
     out = []
     for text, _y in _merge_rows(lines):
-        clean = text.replace(" ", "")
-        if any(k in clean for k in _NOT_MESO):
-            continue
-        m = _MESO_AMOUNT.search(clean)
-        if not m:
-            continue
-        # Windows OCR sometimes drops "楓幣" entirely ("已獲得 (+438)"): still a meso
-        # line if it says 獲得 and shows an explicit "+" amount (EXP/item lines keep
-        # their 經驗 / 道具 words and are skipped above)
-        if not any(c in clean for c in _MESO_CHARS):
-            if not ("獲" in clean or "得" in clean) or m.group(1) not in ("+", "＋"):
-                continue
-        try:
-            amount = int(m.group(2).replace(",", ""))
-        except ValueError:
-            continue
-        if 0 < amount <= 5_000_000:
+        kind, amount = parse_meso_row(text)
+        if kind == "meso" and amount is not None:
             out.append(amount)
     return out
 
@@ -255,7 +279,10 @@ def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
             crop = crop.resize((int(crop.width * factor), int(crop.height * factor)), Image.LANCZOS)
         boosted = ImageOps.autocontrast(crop.convert("L"), cutoff=2)
         variants = (("boosted", boosted), ("inverted", ImageOps.invert(boosted)), ("plain", crop.convert("RGB")))
-    best: list[int] = []
+    # Each treatment garbles different rows, so combine them row by row: rows are
+    # matched by their position, a row takes the first readable amount from any
+    # treatment, and a row any treatment reads as an EXP/item line is dropped.
+    rows: list[dict] = []
     for name, img in variants:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
             tmp_path = tmp.name
@@ -266,16 +293,27 @@ def read_meso_lines_best(path: str, game: dict) -> list[int] | None:
             Path(tmp_path).unlink(missing_ok=True)
         if lines is None:
             MESO_DEBUG.append((name, "skipped (OCR busy)"))
-            return best or None
+            if not rows:
+                return None
+            break
         MESO_DEBUG.append((name, [ln[0] for ln in lines]))
-        found = parse_meso_lines(lines)
-        if len(found) > len(best):
-            best = found
-        # Stop once every row that looks like a pickup gave an amount; otherwise
-        # (garbled digits like "一 4 8") try the next treatment and keep the best
-        if found and len(found) >= count_meso_like_rows(lines):
-            return found
-    return best
+        for text, y in _merge_rows(lines):
+            kind, amount = parse_meso_row(text)
+            if kind == "other":
+                continue
+            row = next((r for r in rows if abs(r["y"] - y) < 0.02), None)
+            if row is None:
+                row = {"y": y, "skip": False, "amount": None}
+                rows.append(row)
+            if kind == "skip":
+                row["skip"] = True
+            elif row["amount"] is None and amount is not None:
+                row["amount"] = amount
+        # Done when every pickup-looking row has an amount
+        if rows and all(r["skip"] or r["amount"] is not None for r in rows):
+            break
+    rows.sort(key=lambda r: r["y"])
+    return [r["amount"] for r in rows if not r["skip"] and r["amount"] is not None]
 
 
 def read_meso_pickups(game: dict) -> list[int] | None:
