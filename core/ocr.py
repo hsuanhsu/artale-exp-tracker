@@ -116,7 +116,7 @@ def ocr_status() -> str | None:
 # Meso pickup lines: "已獲得楓幣 (+438)". The text is faded and drawn over the game
 # scene, so OCR slips are common: 楓→根/枫, 幣→彤/币, "+"→"1", a row split in two.
 _MESO_CHARS = "楓枫根幣币弊帶幤敝彤碸"
-_NOT_MESO = ("經驗", "驗值", "經", "驗", "其他", "道具", "道身", "其心")
+_NOT_MESO = ("經驗", "驗值", "經", "驗", "值", "其他", "道具", "道身", "其心")
 # "(" then the "+" (often misread: "-", "€", "1"…) then the amount
 _MESO_AMOUNT = re.compile(r"[\(（]\s*([+＋]|1(?=\d)|[^\d\s\)）])?\s*(\d[\d,]{0,8})\s*[\)）]?")
 _MAP_SKIP = ("小地圖", "小地图", "地圖", "地图", "WORLD", "世界")
@@ -391,7 +391,9 @@ def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | Non
     mask.putdata([0 if (r > 200 and g > 200 and b > 180) else 255 for r, g, b in box.getdata()])
     from PIL import ImageFilter, ImageOps
     norm = ((left + x0) / W, (top + y0) / H, (left + x1) / W, (top + y1) / H)
+    _close_digit_gaps.runs = 0
     mask = _close_digit_gaps(mask)
+    n_digits = _close_digit_gaps.runs  # one digit per orange square
     # The digits only change on level-up: same-looking box -> same number, no OCR
     key = mask.resize((48, 16)).point(lambda v: 255 if v > 128 else 0).tobytes()
     if key in _level_cache:
@@ -410,8 +412,11 @@ def read_level_box(image_path: str, game: dict) -> tuple[int | None, tuple | Non
             text = "".join(s for s, _ in vision_lines(path, enlarge=False))
         finally:
             Path(path).unlink(missing_ok=True)
-        digits = "".join(ch for ch in text.translate(_DIGIT_FIX) if ch.isdigit())
-        if digits and 1 <= int(digits) <= 200:
+        fixed = "".join(ch for ch in text.translate(_DIGIT_FIX) if not ch.isspace())
+        digits = "".join(ch for ch in fixed if ch.isdigit())
+        # every character must be a digit, one per square ("9E" for 36 is rejected)
+        if digits and digits == fixed and (not n_digits or len(digits) == n_digits) \
+                and 1 <= int(digits) <= 200:
             if len(_level_cache) > 50:
                 _level_cache.clear()
             _level_cache[key] = int(digits)
@@ -432,6 +437,7 @@ def _close_digit_gaps(mask: "Image.Image") -> "Image.Image":
         elif not on and start is not None:
             runs.append((start, x))
             start = None
+    _close_digit_gaps.runs = len(runs)
     if len(runs) < 2:
         return mask
     gap = max(2, h // 8)
@@ -682,13 +688,19 @@ def parse_vision_results(texts: list[str], level_hint: int | None = None) -> OCR
     lv_match = re.search(r'LV\.?\s*(\d{1,3})', clean, re.IGNORECASE)
     if lv_match:
         result.level = int(lv_match.group(1))
-    if level_hint and (result.level is None or result.level != level_hint):
-        result.level = level_hint  # read from the orange level box: more reliable
+    text_level = result.level
+    if level_hint:
+        result.level = level_hint  # from the orange level box (checked against EXP below)
 
     # --- EXP Format A: "EXP 17204[8.83%]" (the bracket is often misread) ---
     exp_a = _parse_exp_a(clean, result.level, result.exp_candidates)
     if exp_a:
         result.exp_current, result.exp_percent = exp_a
+    # The level box is trusted only if it agrees with the EXP number and %
+    if level_hint and result.exp_current and result.exp_percent:
+        need = EXP_TO_NEXT.get(level_hint)
+        if not need or abs(result.exp_current / need * 100 - result.exp_percent) > 0.6:
+            result.level = text_level
 
     # --- EXP Format B: "36.94%(1044230/2827108)" ---
     if result.exp_current is None:
