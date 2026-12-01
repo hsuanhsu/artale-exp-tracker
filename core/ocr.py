@@ -199,7 +199,7 @@ def parse_meso_lines(lines: list) -> list[int]:
 # the pickup messages look exactly like they did a moment ago, so a cheap thumbnail
 # comparison decides whether a new OCR read is needed at all.
 
-def region_fingerprint(path: str, roi, size=(96, 32)) -> list[int]:
+def region_fingerprint(path: str, roi, size=(192, 64)) -> list[int]:
     with Image.open(path) as im:
         W, H = im.size
         x, y, w, h = roi
@@ -207,11 +207,16 @@ def region_fingerprint(path: str, roi, size=(96, 32)) -> list[int]:
         return list(im.crop(box).convert("L").resize(size, Image.BILINEAR).tobytes())
 
 
-def same_picture(a: list[int] | None, b: list[int] | None, tolerance: float = 2.5) -> bool:
-    """True if two fingerprints differ by less than `tolerance` grey levels on average."""
+def same_picture(a: list[int] | None, b: list[int] | None, max_diff: int = 40) -> bool:
+    """True if no spot of the thumbnail changed noticeably.
+
+    Judged by the LARGEST per-pixel difference, not the average: a couple of changed
+    digits or one new message line is a small part of the area, and an average
+    hides it (that made v1.3.4 keep reusing a stale EXP number on macOS).
+    """
     if not a or not b or len(a) != len(b):
         return False
-    return sum(abs(p - q) for p, q in zip(a, b)) / len(a) < tolerance
+    return max(abs(p - q) for p, q in zip(a, b)) < max_diff
 
 
 class _Remember:
@@ -228,7 +233,6 @@ class _Remember:
         self.fp, self.value = fp, value
 
 
-_status_memory = _Remember()
 _meso_memory = _Remember()
 _job_memory = _Remember()
 
@@ -490,12 +494,16 @@ def parse_job(lines: list, lv_box: tuple | None = None) -> str | None:
         return None
     name = _clean_job(pick[0])
     # Use exactly what's written; the known list never shortens a name ("星光遊俠" stays)
-    return name if 2 <= len(name) <= 8 else None
+    return name if 2 <= len(name) <= 12 else None
 
 
 def _clean_job(text: str) -> str:
-    t = "".join(_CJK_RE.findall(text.translate(_SIMPLIFIED)))
-    return t.lstrip("一丨")
+    """Keep the job as written, e.g. "大魔導士(冰、雷)": Chinese characters plus the
+    brackets and 、 some jobs use; drop OCR noise like a leading stroke."""
+    t = text.translate(_SIMPLIFIED).replace("（", "(").replace("）", ")").replace(",", "、").replace("，", "、")
+    t = "".join(ch for ch in t if _CJK_RE.match(ch) or ch in "()、")
+    t = t.lstrip("一丨")
+    return t if t.count("(") == t.count(")") else t.replace("(", "").replace(")", "")
 
 
 def _ocr_text_variants(img: "Image.Image") -> list[str]:
@@ -775,7 +783,6 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
 
     try:
         level, lv_box = read_level_box(img_path, game_info)
-        strip = region_fingerprint(img_path, STATUS_TEXT_STRIP)
         if read_map:
             game_info["map"] = read_map_name(img_path)
             bx, by, bw, bh = status_bar_roi(game_info)
@@ -788,11 +795,9 @@ def do_capture_and_ocr(read_map: bool = False) -> tuple[OCRResult | None, dict |
                     _job_memory.put(job_fp, job)
             game_info["job"] = job
 
-        texts = _status_memory.get(strip)
-        if texts is None:
-            texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info)) or []]
-            if texts:
-                _status_memory.put(strip, texts)
+        # The status bar is always read: EXP is the core reading, and a few changed
+        # digits are too small a change to detect reliably
+        texts = [s for s, _ in vision_lines(img_path, roi=status_bar_roi(game_info)) or []]
 
         if not texts:
             logger.warning("Vision OCR returned no results")

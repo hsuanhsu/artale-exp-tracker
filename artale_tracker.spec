@@ -77,7 +77,7 @@ app = BUNDLE(
     icon='assets/AppIcon.icns',
     bundle_identifier='com.artale.exptracker',
     info_plist={
-        'CFBundleShortVersionString': '1.3.4',
+        'CFBundleShortVersionString': '1.3.5',
         'CFBundleName': 'Artale EXP Tracker',
         'CFBundleIdentifier': 'com.artale.exptracker',
         'LSUIElement': True,
