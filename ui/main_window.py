@@ -743,16 +743,6 @@ class MainWindow(QMainWindow):
             self._capture_timer.start() if use_exp else self._capture_timer.stop()
             self._meso_timer.start() if use_gold else self._meso_timer.stop()
 
-    def _split_on_map_change(self, new_map: str):
-        """Moved to another map: close this record and start a fresh one for the new map."""
-        self._save_session()
-        self.tracker.reset(keep_context=True)
-        self.tracker.current_map = new_map
-        self.tracker.start()
-        self._status_label.setText(f"換到 {new_map}，開始新的紀錄")
-        if self._overlay:
-            self._refresh_overlay()
-
     @pyqtSlot()
     def _on_stop(self):
         if self._is_capturing:
@@ -839,15 +829,13 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot()
     def _do_ocr_tick(self):
-        read_map = self._ocr_ticks % 2 == 0  # minimap + job every ~10s
+        # Map and job are read only right after ▶ 開始 (a few times, then fixed)
+        read_map = self.tracker.needs_map_or_job()
         self._ocr_ticks += 1
         result, game_info = do_capture_and_ocr(read_map=read_map)
         if game_info is not None and read_map and game_info.get("on_screen", True):
             self.tracker.note_job(game_info.get("job"))
-            new_map = self.tracker.note_map(game_info.get("map"))
-            if new_map:
-                self._split_on_map_change(new_map)
-                return  # next tick takes the baseline on the new map
+            self.tracker.note_map(game_info.get("map"))
         if game_info is None:
             self._status_label.setText("遊戲視窗消失了...")
             return

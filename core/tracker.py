@@ -89,14 +89,14 @@ class Tracker:
         self.pickups_since_inventory = 0
         self.gold_before_inventory = 0     # pickups counted before the first inventory read
         self.current_map: str | None = None
-        self._pending_map: str | None = None
-        self._pending_hits = 0
+        self.map_votes: dict[str, int] = {}
+        self.map_locked = False
         self.job_counts: dict[str, int] = {}
         self.level_start: int | None = None
 
     def reset(self, keep_context: bool = False):
         """Clear all stats. keep_context keeps the current map and job (same place, same character)."""
-        cur_map, jobs = self.current_map, dict(self.job_counts)
+        jobs = dict(self.job_counts)
         self.snapshots.clear()
         self.deltas.clear()
         self.start_time = None
@@ -116,9 +116,10 @@ class Tracker:
         self._level_votes = []
         self._pending_base = None
         self._chain_start = 0.0
-        self.current_map = cur_map if keep_context else None
-        self._pending_map = None
-        self._pending_hits = 0
+        # The map is read again after every reset (you may have moved); the job is kept
+        self.current_map = None
+        self.map_votes = {}
+        self.map_locked = False
         self.job_counts = jobs if keep_context else {}
         self.level_start = None
 
@@ -134,26 +135,22 @@ class Tracker:
         return self.meso.total
 
     # ── map ──
-    def note_map(self, name: str | None) -> str | None:
-        """Feed a minimap read. Returns the new map name once a change is confirmed
-        (seen twice in a row, to ignore one-off OCR misreads); the caller decides what
-        to do (end this record, start a new one) and then sets current_map."""
-        if not name:
-            return None
-        if self.current_map is None:
-            self.current_map = name
-            return None
-        if name == self.current_map:
-            self._pending_map, self._pending_hits = None, 0
-            return None
-        if name == self._pending_map:
-            self._pending_hits += 1
-        else:
-            self._pending_map, self._pending_hits = name, 1
-        if self._pending_hits >= 2:
-            self._pending_map, self._pending_hits = None, 0
-            return name
-        return None
+    MAP_READS = 3  # minimap reads after ▶ 開始 before the map is fixed for this record
+
+    def note_map(self, name: str | None):
+        """Collect the first few minimap readings after ▶ 開始 and fix the map to the
+        most common one. It is not read again until a reset: experience is tracked on
+        one map, and re-reading made small OCR differences ("烏魯莊園1" / "烏魯莊園")
+        look like map changes."""
+        if self.map_locked or not name:
+            return
+        self.map_votes[name] = self.map_votes.get(name, 0) + 1
+        self.current_map = max(self.map_votes.items(), key=lambda kv: kv[1])[0]
+        if sum(self.map_votes.values()) >= self.MAP_READS:
+            self.map_locked = True
+
+    def needs_map_or_job(self) -> bool:
+        return not self.map_locked or sum(self.job_counts.values()) < self.MAP_READS
 
     def note_job(self, job: str | None):
         if job:

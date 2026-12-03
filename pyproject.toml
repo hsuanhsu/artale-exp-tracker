@@ -1,6 +1,6 @@
 [project]
 name = "artale-exp-tracker"
-version = "1.3.5"
+version = "1.3.6"
 description = "Floating EXP / meso tracker for MapleStory Worlds Artale (macOS and Windows)"
 requires-python = ">=3.12"
 dependencies = [
